@@ -476,28 +476,35 @@ function refreshConnectionStatusDisplay() {
 function captureCharacter() {
     const character = currentCharacter();
     if (!character) return null;
-    const data = deepClone(character.data ?? {});
-    // Scoped regex scripts belong to the character card, but they are their
-    // own native resource rather than role-version content. Capturing the
-    // whole data object here used to make an old character version silently
-    // resurrect deleted scripts (or discard newly imported ones).
-    if (data.extensions) delete data.extensions.regex_scripts;
-    // Opening greetings are a card-level catalog with its own binding system.
-    // A role version is never allowed to archive or replace that catalog.
-    delete data.alternate_greetings;
-    // Names and groups are card-level metadata too. Do not let a saved role
-    // version freeze an old copy that could overwrite a later reorganisation.
-    delete data.extensions?.one_click_snapshot;
     return {
         avatar: character.avatar,
         name: character.name,
         description: character.description ?? '',
-        personality: character.personality ?? '',
-        scenario: character.scenario ?? '',
-        mes_example: character.mes_example ?? '',
-        talkativeness: character.talkativeness,
-        data,
     };
+}
+
+/** Remove legacy character-card fields from versions; only descriptions are versioned. */
+function normalizeCharacterVersionData() {
+    let changed = false;
+    for (const [avatar, versions] of Object.entries(settings().characterVersions ?? {})) {
+        if (!Array.isArray(versions)) continue;
+        for (const version of versions) {
+            if (!version?.data || typeof version.data !== 'object') continue;
+            const data = version.data;
+            const normalized = {
+                avatar: data.avatar ?? avatar,
+                name: data.name ?? '',
+                description: String(data.description ?? ''),
+            };
+            const keys = Object.keys(data);
+            if (keys.length !== 3 || keys.some(key => !Object.hasOwn(normalized, key))
+                || Object.keys(normalized).some(key => data[key] !== normalized[key])) {
+                version.data = normalized;
+                changed = true;
+            }
+        }
+    }
+    return changed;
 }
 
 function capturePersona() {
@@ -1795,96 +1802,31 @@ async function applyRegex(state) {
     }
 }
 
-function captureGreetingCatalog(character = currentCharacter()) {
-    if (!character) return null;
-    const data = character.data ?? {};
-    return {
-        hasFirstMes: Object.hasOwn(character, 'first_mes'),
-        firstMes: character.first_mes,
-        hasAlternateGreetings: Object.hasOwn(data, 'alternate_greetings'),
-        alternateGreetings: deepClone(data.alternate_greetings ?? []),
-    };
-}
-
-function restoreGreetingCatalog(catalog, character = currentCharacter()) {
-    if (!catalog || !character) return false;
-    let changed = false;
-    if (catalog.hasFirstMes) {
-        if (character.first_mes !== catalog.firstMes) {
-            character.first_mes = catalog.firstMes;
-            changed = true;
-        }
-    } else if (Object.hasOwn(character, 'first_mes')) {
-        delete character.first_mes;
-        changed = true;
-    }
-    character.data ??= {};
-    if (catalog.hasAlternateGreetings) {
-        if (!presetParametersEqual(character.data.alternate_greetings, catalog.alternateGreetings)) {
-            character.data.alternate_greetings = deepClone(catalog.alternateGreetings);
-            changed = true;
-        }
-    } else if (Object.hasOwn(character.data, 'alternate_greetings')) {
-        delete character.data.alternate_greetings;
-        changed = true;
-    }
-    if (changed) select_selected_character(this_chid, { switchMenu: false });
-    return changed;
-}
-
-async function applyCharacter(state, versionId = null, { persist = true, preserveGreetingCatalog = true, greetingCatalog = null } = {}) {
+async function applyCharacter(state, versionId = null, { persist = true } = {}) {
     const character = currentCharacter();
     if (!state || !character) return;
     if (state.avatar !== character.avatar) {
         toastr.warning(`“${state.name}”不是当前角色，已跳过角色版本。`, '一键快照');
         return;
     }
-    const liveGreetingCatalog = preserveGreetingCatalog ? (greetingCatalog ?? captureGreetingCatalog(character)) : null;
-    const currentExtensions = character.data?.extensions ?? {};
-    const hasCurrentScopedRegex = Object.hasOwn(currentExtensions, 'regex_scripts');
-    const currentScopedRegex = deepClone(currentExtensions.regex_scripts);
-    const currentSnapshotExtension = deepClone(currentExtensions.one_click_snapshot ?? {});
-    const data = deepClone(state.data ?? {});
-    data.extensions ??= {};
-    // Older saved versions may still contain regex_scripts. Always keep the
-    // live card value instead: the regex panel and regex snapshot scope own
-    // that data and must not be overwritten by a character-version switch.
-    delete data.extensions.regex_scripts;
-    if (hasCurrentScopedRegex) data.extensions.regex_scripts = currentScopedRegex;
-    data.extensions.one_click_snapshot = { ...currentSnapshotExtension, versionId };
+    // A character version is only a description. Legacy records may contain
+    // other card fields, but switching one must leave those live fields alone.
+    character.description = String(state.description ?? '');
     // Ride along with the save this function already performs instead of
     // writing the character card a second time.
     if (versionId && isNameMirrorEnabled('character', character.avatar)) {
         const mirrored = characterVersions().find(version => version.id === versionId)?.name;
-        if (mirrored) data.character_version = mirrored;
-    }
-    if (preserveGreetingCatalog) {
-        if (liveGreetingCatalog?.hasAlternateGreetings) data.alternate_greetings = deepClone(liveGreetingCatalog.alternateGreetings);
-        else delete data.alternate_greetings;
+        if (mirrored) {
+            character.data ??= {};
+            character.data.character_version = mirrored;
+        }
     }
     if (versionId) settings().activeCharacterVersions[character.avatar] = versionId;
     else delete settings().activeCharacterVersions[character.avatar];
-    const characterUpdate = {
-        description: state.description,
-        personality: state.personality,
-        scenario: state.scenario,
-        mes_example: state.mes_example,
-        talkativeness: state.talkativeness,
-        data,
-    };
-    // Do not even assign this field while preserving. Omitting it prevents an
-    // incomplete or legacy version object from turning a live greeting into
-    // undefined before the safety restore runs.
-    if (!preserveGreetingCatalog) characterUpdate.first_mes = state.first_mes;
-    Object.assign(character, characterUpdate);
     select_selected_character(this_chid, { switchMenu: false });
     if (persist) {
-        // SillyTavern rebuilds chat[0] from first_mes and alternate_greetings
-        // when a character is saved before the first reply. A snapshot must
-        // never rewrite that already-opened greeting: it would shift the
-        // swipe indexes and invalidate greeting-to-snapshot bindings. Its
-        // native "newChat" marker skips only that regeneration branch while
-        // still saving the card for an explicit, manual application.
+        // Use the native character save path after changing only the
+        // description, plus the optional native version label above.
         await createOrEditCharacter(new CustomEvent('newChat'));
     }
     if (versionId) syncVersionAvatarToGallery('character', currentCharacterVersion());
@@ -1959,13 +1901,23 @@ async function applyWorldInfo(state, { excludedSources = new Set() } = {}) {
         const ptSetGate = window.PT_setWorldbookGroupGate;
         const hasGateControl = typeof ptSetGate === 'function';
         if (savedGates.length && hasGateControl) {
+            let gatesChanged = false;
             for (const gate of restoreGates) {
-                if (typeof gate.enabled !== 'boolean' || !currentById.has(gate.id)) continue;
+                const current = currentById.get(gate.id);
+                if (typeof gate.enabled !== 'boolean' || !current) continue;
+                // The provider setter persists its grouping state. Avoid a
+                // write for every group when this snapshot already matches;
+                // nested books can otherwise turn a no-op apply into many
+                // sequential settings writes.
+                if (current.enabled === gate.enabled) continue;
                 await ptSetGate(book.name, gate.id, !gate.enabled);
+                gatesChanged = true;
             }
-            // PT's setter persists grouping metadata. Reload before editing
-            // entry switches so stale data cannot overwrite that metadata.
-            data = await loadWorldInfo(book.name);
+            if (gatesChanged) {
+                // PT's setter persists grouping metadata. Reload before editing
+                // entry switches so stale data cannot overwrite that metadata.
+                data = await loadWorldInfo(book.name);
+            }
         } else if (savedGates.length && !hasGateControl) {
             // Some builds do not expose group switches. Keep their grouping
             // untouched while still restoring each entry's own switch below.
@@ -2143,22 +2095,10 @@ function createInitialVersionFor(type, avatar) {
     if (type === 'character') {
         const character = (characters ?? []).find(item => item.avatar === avatar);
         if (!character) return null;
-        const data = deepClone(character.data ?? {});
-        // Same exclusions as a normal capture: scoped regex, the greeting
-        // catalog and our own metadata are card-level resources, not version
-        // content, and a version must never freeze a copy of them.
-        if (data.extensions) delete data.extensions.regex_scripts;
-        delete data.alternate_greetings;
-        delete data.extensions?.one_click_snapshot;
         state = {
             avatar,
             name: character.name,
             description: character.description ?? '',
-            personality: character.personality ?? '',
-            scenario: character.scenario ?? '',
-            mes_example: character.mes_example ?? '',
-            talkativeness: character.talkativeness,
-            data,
         };
     } else {
         if (!power_user.personas?.[avatar]) return null;
@@ -2764,26 +2704,13 @@ async function applySnapshot(snapshot, { silent = false, skipMismatchPrompt = fa
     if (compatibility.chatMismatch) excludedSources.add('聊天世界书');
     if (excludeChatWorldbook) excludedSources.add('聊天世界书');
 
-    // Automatic chat, role-default, and opening-greeting bindings must never
-    // treat a role version as the source of truth for the card's greeting
-    // catalog. Keep a full copy for the whole application, not just the
-    // character-version assignment: native preset/regex reloads can happen
-    // afterwards and used to leave an old version's empty first_mes in memory.
-    const liveGreetingCatalog = captureGreetingCatalog();
     applying = true;
     try {
         const payload = snapshot.payload ?? {};
-        // Opening greetings belong to the character card's greeting catalog,
-        // not to a snapshot's version/switch state. Preserve them for manual
-        // applications as well as automatic bindings, otherwise an older
-        // version could silently overwrite (or remove) the first greeting
-        // just before regex forces a chat reload.
+        // Character versions only replace the description. Opening greetings
+        // remain on the live character card and are outside version content.
         if (snapshot.scopes?.character && !compatibility.characterMismatch) {
-            await applySnapshotCharacterVersion(payload.character, {
-                persist: persistCharacter,
-                preserveGreetingCatalog: true,
-                greetingCatalog: liveGreetingCatalog,
-            });
+            await applySnapshotCharacterVersion(payload.character, { persist: persistCharacter });
         }
         if (snapshot.scopes?.persona && !compatibility.personaMismatch) await applySnapshotPersonaVersion(payload.persona);
         if (snapshot.scopes?.theme && !compatibility.themeMismatch) await applyTheme(payload.theme);
@@ -2810,10 +2737,6 @@ async function applySnapshot(snapshot, { silent = false, skipMismatchPrompt = fa
         toastr.error(`应用失败：${error.message}`, '一键快照');
         return false;
     } finally {
-        // Reassert after every scope has finished (or after a partial failure).
-        // This is deliberately in-memory only: automatic bindings must not
-        // save a changed card.
-        restoreGreetingCatalog(liveGreetingCatalog);
         applying = false;
     }
 }
@@ -4317,10 +4240,8 @@ function pruneVersionGroups(type) {
 }
 
 function emptyVersionData(type, state) {
-    // Versions are deliberately description-first. Keep the rest of the
-    // character card as a safe baseline instead of making a blank version
-    // unexpectedly wipe fields the user is not editing here.
-    if (type === 'character') return { ...state, description: '' };
+    // A blank role version is only an empty description; it carries no card data.
+    if (type === 'character') return { avatar: state.avatar, name: state.name, description: '' };
     return { ...state, descriptor: { ...deepClone(state.descriptor ?? {}), description: '' } };
 }
 
@@ -4687,19 +4608,23 @@ async function openVersionDescriptionEditor(type, version) {
     root.append($('<label class="ocs-version-edit-label"></label>').text(label).append($('<textarea class="text_pole" rows="12"></textarea>').val(getVersionDescription(type, version))));
     const actions = $('<div class="ocs-version-editor-actions"></div>');
     actions.append($('<button class="ocs-button ocs-primary">保存</button>').on('click', async () => {
-        const data = deepClone(version.data);
         const value = String(root.find('textarea').val() ?? '');
-        if (type === 'character') data.description = value;
-        else { data.descriptor ??= {}; data.descriptor.description = value; }
-        version.data = data;
+        if (type === 'character') {
+            // Normalize legacy records the next time they are edited so old
+            // card fields are removed from the stored version as well.
+            version.data = { avatar: version.data?.avatar, name: version.data?.name, description: value };
+        } else {
+            const data = deepClone(version.data);
+            data.descriptor ??= {};
+            data.descriptor.description = value;
+            version.data = data;
+        }
         version.updatedAt = Date.now();
         saveSettingsDebounced();
         const context = versionContext(type);
         if (context.current?.id === version.id) {
-            // The user is editing the version already active in SillyTavern,
-            // so keep its native editor in sync. This is not a version switch;
-            // preserve the live greeting catalog while writing the update.
-            await context.apply(version.data, version.id, { preserveGreetingCatalog: true });
+            // Keep the native description field in sync with the active version.
+            await context.apply(version.data, version.id);
             saveSettingsDebounced();
             toastr.success(`已保存并同步当前版本：${version.name}`, '一键快照');
         } else {
@@ -6226,10 +6151,8 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
         for (const entry of entries) list.append($('<li></li>').attr('title', entry).text(entry));
         return list;
     };
-    const appendBookEntries = (bookNode, entries, livePtGroups = new Map()) => {
+    const appendBookEntries = (bookNode, book, entries, livePtGroups = new Map()) => {
         const body = drawerBody(bookNode);
-        const groups = new Map();
-        const ungrouped = [];
         // Prefixed with the recorded light only while the setting is on, so a
         // user who never uses it does not get a column of emoji.
         const showStrategy = feature('snapshot.worldEntryStrategy');
@@ -6237,20 +6160,91 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
             const icon = showStrategy ? WORLD_ENTRY_STRATEGIES[entry.strategy]?.icon : '';
             return icon ? `${icon} ${entry.label}` : entry.label;
         };
+
+        // The saved gate hierarchy is the primary grouping. Render it in the
+        // same reading order as the editor, interleaving child groups and
+        // direct entries by their original entry positions.
+        const gates = book.ptGates ?? [];
+        const tree = snapshotGateTree(gates);
+        const visible = new Map(entries.map(entry => [String(entry.uid), entry]));
+        for (const node of tree.nodes.values()) node.entries = [];
+        const assigned = new Set();
+        for (const node of tree.nodes.values()) {
+            for (const uid of node.gate.uids ?? []) {
+                const key = String(uid);
+                const entry = visible.get(key);
+                if (!entry || assigned.has(key)) continue;
+                node.entries.push(entry);
+                assigned.add(key);
+            }
+        }
+        const entryOrder = new Map((book.entries ?? []).map((entry, index) => [String(entry.uid), index]));
+        const orderOf = entry => entryOrder.get(String(entry.uid)) ?? Number.MAX_SAFE_INTEGER;
+        const descendants = (node, seen = new Set()) => {
+            if (seen.has(node)) return [];
+            seen.add(node);
+            return [...node.entries, ...node.children.flatMap(child => descendants(child, seen))];
+        };
+        const firstOrder = node => Math.min(...descendants(node).map(orderOf));
+        const appendOrdered = (container, items) => {
+            let currentList = null;
+            for (const item of items) {
+                if (item.entry) {
+                    if (!currentList) {
+                        currentList = $('<ul class="ocs-content-items"></ul>');
+                        container.append(currentList);
+                    }
+                    currentList.append($('<li></li>').attr('title', text(item.entry)).text(text(item.entry)));
+                    continue;
+                }
+                currentList = null;
+                container.append(item.render());
+            }
+        };
+        const renderGate = (node, seen = new Set()) => {
+            if (seen.has(node)) return null;
+            const nextSeen = new Set(seen).add(node);
+            const members = descendants(node);
+            if (!members.length) return null;
+            const drawer = makeDrawer('ocs-content-entry-group ocs-world-entry-group', node.gate.name || '未命名分组', `${members.length} 条`);
+            const children = node.entries.map(entry => ({ order: orderOf(entry), entry }));
+            for (const child of node.children) {
+                const childNode = renderGate(child, nextSeen);
+                if (childNode) children.push({ order: firstOrder(child), render: () => childNode });
+            }
+            children.sort((a, b) => a.order - b.order);
+            appendOrdered(drawerBody(drawer), children);
+            return drawer;
+        };
+
+        const topLevel = [];
+        for (const node of tree.roots) {
+            const rendered = renderGate(node);
+            if (rendered) topLevel.push({ order: firstOrder(node), render: () => rendered });
+        }
+        const fallbackGroups = new Map();
         for (const entry of entries) {
+            if (assigned.has(String(entry.uid))) continue;
             const group = entry.ptGroup || livePtGroups.get(String(entry.uid)) || entry.group || '';
-            if (!group) { ungrouped.push(text(entry)); continue; }
-            if (!groups.has(group)) groups.set(group, []);
-            groups.get(group).push(text(entry));
+            if (!group) {
+                topLevel.push({ order: orderOf(entry), entry });
+                continue;
+            }
+            if (!fallbackGroups.has(group)) fallbackGroups.set(group, []);
+            fallbackGroups.get(group).push(entry);
         }
-        // Unnamed entries stay as a flat list in their saved order. Named
-        // groups remain collapsible so a lorebook with many entries is tidy.
-        if (ungrouped.length) body.append(itemList(ungrouped));
-        for (const [group, labels] of groups) {
-            const entryGroup = makeDrawer('ocs-content-entry-group', group, `${labels.length} 条`);
-            drawerBody(entryGroup).append(itemList(labels));
-            body.append(entryGroup);
+        for (const [group, members] of fallbackGroups) {
+            topLevel.push({
+                order: Math.min(...members.map(orderOf)),
+                render: () => {
+                    const drawer = makeDrawer('ocs-content-entry-group ocs-world-entry-group', group, `${members.length} 条`);
+                    drawerBody(drawer).append(itemList(members.map(text)));
+                    return drawer;
+                },
+            });
         }
+        topLevel.sort((a, b) => a.order - b.order);
+        appendOrdered(body, topLevel);
         if (!entries.length) body.append(itemList([]));
     };
     const bookDetails = (book) => {
@@ -6261,7 +6255,7 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
         // pushes everything after it to the far end of the row.
         const owner = worldBookOwnerLabel(book, chatWorlds);
         if (owner) bookNode.children('summary').children('b').append($('<small class="ocs-world-owner"></small>').text(` · ${owner}`));
-        appendBookEntries(bookNode, enabled, livePtGroups);
+        appendBookEntries(bookNode, book, enabled, livePtGroups);
         return bookNode;
     };
     /** One labelled row, either read-only text or a dropdown. */
@@ -7601,7 +7595,8 @@ async function applyCurrentGreetingSnapshot({ showToast = true } = {}) {
     if (!snapshotCanBindToCurrentCharacter(selection.snapshot, { notify: true })) return false;
 
     const compatibility = applyCompatibility(selection.snapshot);
-    const applied = await applySnapshot(selection.snapshot, { skipMismatchPrompt: true, persistCharacter: false, preserveGreetingCatalog: true });
+    // Use the same single “已应用” notice as every other snapshot entry point.
+    const applied = await applySnapshot(selection.snapshot, { silent: !showToast, skipMismatchPrompt: true, persistCharacter: false });
     if (!applied) return false;
     greetingSnapshotPending = {
         chatId,
@@ -7612,7 +7607,6 @@ async function applyCurrentGreetingSnapshot({ showToast = true } = {}) {
         compatibleOnly: (selection.record.userMode === 'compatible' && compatibility.requirements.needsPersona)
             || compatibility.personaMismatch || compatibility.characterMismatch,
     };
-    if (showToast) toastr.success(`已按开场白应用快照：${selection.snapshot.name}`, '一键快照');
     return true;
 }
 
@@ -7680,7 +7674,7 @@ async function applyCurrentCharacterDefault() {
     // Role defaults never carry a single chat's lorebook into another chat.
     // User-specific parts are automatically skipped when the native persona
     // selection for this chat does not match the snapshot's user.
-    await applySnapshot(snapshot, { skipMismatchPrompt: true, excludeChatWorldbook: true, persistCharacter: false, preserveGreetingCatalog: true });
+    await applySnapshot(snapshot, { skipMismatchPrompt: true, excludeChatWorldbook: true, persistCharacter: false });
 }
 
 async function onChatChanged() {
@@ -7716,7 +7710,7 @@ async function onChatChanged() {
         // before this version as soon as their chat is visited.
         rememberCurrentChatBinding(snapshot.id);
         saveSettingsDebounced();
-        const applied = await applySnapshot(snapshot, { skipMismatchPrompt: true, persistCharacter: false, preserveGreetingCatalog: true, allowThemeOverride: true });
+        const applied = await applySnapshot(snapshot, { skipMismatchPrompt: true, persistCharacter: false, allowThemeOverride: true });
         if (!applied) {
             if (lastChatBindingApplication === applicationKey) lastChatBindingApplication = null;
             return;
@@ -7755,7 +7749,9 @@ $(async () => {
     onFeatureChange(applyFeatureState);
     installFeatureSettings();
     setTimeout(installFeatureSettings, 1000);
-    if (syncStoredSnapshotVersionNames()) saveSettingsDebounced();
+    const renamedSnapshots = syncStoredSnapshotVersionNames();
+    const normalizedCharacterVersions = normalizeCharacterVersionData();
+    if (renamedSnapshots || normalizedCharacterVersions) saveSettingsDebounced();
 
     // Keeping snapshots pointed at a renamed theme, and the version avatar
     // picker, are part of their features rather than switchable extras.
