@@ -22,7 +22,8 @@ import {
 import { extension_settings, saveMetadataDebounced } from '../../../extensions.js';
 import { accountStorage } from '../../../util/AccountStorage.js';
 import { getWorldInfoSettings, loadWorldInfo, onWorldInfoChange, saveWorldInfo, setWIOriginalDataValue, world_names } from '../../../world-info.js';
-import { PAGINATION_TEMPLATE, getCharaFilename, getSortableDelay, localizePagination, paginationDropdownChangeHandler, renderPaginationDropdown } from '../../../utils.js';
+import { getCharaFilename, getSortableDelay } from '../../../utils.js';
+import { t } from '../../../i18n.js';
 import { getPresetManager } from '../../../preset-manager.js';
 import { power_user } from '../../../power-user.js';
 import { getChatCompletionModel, selected_proxy, settingsToUpdate } from '../../../openai.js';
@@ -37,6 +38,42 @@ import { feature, initFeatures, installFeatureSettings, onFeatureChange } from '
 const EXTENSION_KEY = 'one_click_snapshot';
 const METADATA_KEY = 'one_click_snapshot';
 const $ = window.jQuery;
+
+// SillyTavern 1.19+ / TauriTavern v2.5.1 moved pagination helpers out of
+// utils.js into scripts/pagination.js. Keep lightweight local equivalents here
+// so the extension loads on both older SillyTavern builds and newer hosts.
+const PAGINATION_TEMPLATE = '<%= rangeStart %>-<%= rangeEnd %> .. <%= totalNumber %>';
+
+function localizePagination(container) {
+    container.find('[title="Next page"]').attr('title', t`Next page`);
+    container.find('[title="Previous page"]').attr('title', t`Previous page`);
+    container.find('[title="First page"]').attr('title', t`First page`);
+    container.find('[title="Last page"]').attr('title', t`Last page`);
+}
+
+function renderPaginationDropdown(pageSize, sizeChangerOptions) {
+    const sizeSelect = document.createElement('select');
+    sizeSelect.classList.add('J-paginationjs-size-select');
+    const options = [...sizeChangerOptions];
+    if (!options.includes(pageSize)) {
+        options.unshift(pageSize);
+        options.sort((a, b) => a - b);
+    }
+    for (const size of options) {
+        const option = document.createElement('option');
+        option.value = `${size}`;
+        option.textContent = `${size} ${t`/ page`}`;
+        if (size === pageSize) option.setAttribute('selected', 'selected');
+        sizeSelect.appendChild(option);
+    }
+    return sizeSelect.outerHTML;
+}
+
+function paginationDropdownChangeHandler(event, size) {
+    const dropdown = $(event?.originalEvent?.currentTarget || event.delegateTarget).find('select');
+    dropdown.find('[selected]').removeAttr('selected');
+    dropdown.find(`[value=${size}]`).attr('selected', '');
+}
 let applying = false;
 let versionAutoSyncTimer = null;
 let qrShortcutObserver = null;
