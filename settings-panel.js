@@ -44,6 +44,27 @@ export const FEATURES = [
         note: '把当前的角色、用户、预设、世界书、正则等状态整套存下来，之后一键还原。',
         children: [
             {
+                key: 'snapshot.quickSwitch',
+                label: '单范围快照快捷',
+                note: '在美化、世界书、预设、API、正则页面点击相机按钮，直接切换、保存或更新只记录了这一项的快照。',
+            },
+            {
+                key: 'snapshot.favoriteShortcuts',
+                label: '常用快照快捷方式',
+                note: '在快照库点星标添加常用快照，再从悬浮球或「快捷标签」切换。',
+                default: false,
+                children: [
+                    { key: 'snapshot.favoriteBall', label: '悬浮球' },
+                    { key: 'snapshot.quickTags', label: '快捷标签兼容', default: false },
+                ],
+            },
+            {
+                key: 'snapshot.inheritBranch',
+                label: '分支沿用原聊天快照',
+                note: '打开分支时自动应用创建分支时继承的快照。给分支单独绑定快照后，以分支自己的绑定为准。',
+                default: false,
+            },
+            {
                 key: 'snapshot.contentEditor',
                 label: '在快照内容里修改',
                 note: '「查看内容」页多一个「修改」按钮，可以直接改这个快照记录了什么——换世界书、换版本、换预设、挑正则规则，也能增删范围。\n\n改的只是快照本身，不会动你当前正在用的状态，所以在玩着别的角色时也能整理快照。',
@@ -120,13 +141,13 @@ indexNodes(FEATURES);
 /** @type {(() => object)|null} */
 let settingsAccessor = null;
 
-/** @type {((key: string, value: boolean) => void)[]} */
+/** @type {((key: string, value: boolean|number) => void)[]} */
 const changeHandlers = [];
 
 /**
  * Registers a callback for switch changes, so the parts that can be applied
  * without a reload are applied immediately.
- * @param {(key: string, value: boolean) => void} handler Called after the value is stored
+ * @param {(key: string, value: boolean|number) => void} handler Called after the value is stored
  */
 export function onFeatureChange(handler) {
     changeHandlers.push(handler);
@@ -153,7 +174,12 @@ export function feature(key) {
     }
     if (node.parentKey && !feature(node.parentKey)) return false;
 
-    const stored = store()[key];
+    return ownFeatureValue(node);
+}
+
+// A collapsed child keeps its own selection even when its parent is off.
+function ownFeatureValue(node) {
+    const stored = store()[node.key];
     return typeof stored === 'boolean' ? stored : node.default !== false;
 }
 
@@ -163,10 +189,14 @@ export function feature(key) {
  */
 export function setFeature(key, value) {
     store()[key] = Boolean(value);
+    notifyChange(key, Boolean(value));
+}
+
+function notifyChange(key, value) {
     saveSettingsDebounced();
     for (const handler of changeHandlers) {
         try {
-            handler(key, Boolean(value));
+            handler(key, value);
         } catch (error) {
             console.error('[One-click Snapshot] feature change handler failed', error);
         }
@@ -184,6 +214,11 @@ export function initFeatures(getSettings) {
     // inert, but settings.json is shared with everything else in SillyTavern
     // and there is no reason to carry dead keys in it forever.
     const values = store();
+    if (!Object.hasOwn(values, 'snapshot.favoriteShortcuts') && Object.hasOwn(values, 'snapshot.favoriteBall')) {
+        values['snapshot.favoriteShortcuts'] = values['snapshot.favoriteBall'];
+        delete values['snapshot.favoriteBall'];
+        saveSettingsDebounced();
+    }
     const stale = Object.keys(values).filter(key => !NODES.has(key));
     if (!stale.length) return;
 
@@ -236,15 +271,21 @@ function renderLabel(node, nameClass) {
 function renderChild(node) {
     const row = $('<div class="ocs-sub"></div>');
     const head = $('<div class="ocs-sub-head"></div>');
-    const input = $('<input type="checkbox">').attr('id', inputId(node.key)).prop('checked', feature(node.key));
+    const input = $('<input type="checkbox">').attr('id', inputId(node.key)).prop('checked', ownFeatureValue(node));
     head.append(input, renderLabel(node, 'ocs-sub-name'));
     row.append(head);
+    if (node.key === 'snapshot.quickTags') row.addClass('ocs-quick-tags-setting').prop('hidden', !quickTagsAvailable);
+    if (node.key === 'snapshot.favoriteBall') {
+        const size = renderBallSize().prop('hidden', !input.prop('checked'));
+        head.append(size);
+        input.on('change', () => size.prop('hidden', !input.prop('checked')));
+    }
 
     if (node.children?.length) {
         // One inner wrapper, always: the 0fr/1fr collapse only sizes the first
         // grid row, so several direct children would each land in an implicit
         // auto row and keep their height while the parent fades out.
-        const nested = $('<div class="ocs-collapse ocs-sub-nest"></div>').toggleClass('is-open', feature(node.key));
+        const nested = $('<div class="ocs-collapse ocs-sub-nest"></div>').toggleClass('is-open', ownFeatureValue(node));
         const inner = $('<div class="ocs-collapse-inner"></div>');
         for (const child of node.children) inner.append(renderChild(child));
         nested.append(inner);
@@ -260,6 +301,33 @@ function renderChild(node) {
         setFeature(node.key, this.checked);
     });
     return row;
+}
+
+const BALL_SIZE = { min: 28, max: 72, initial: 42 };
+
+export function favoriteBallSize() {
+    const size = Number(settingsAccessor().favoriteBallSize);
+    return Number.isFinite(size) ? Math.min(BALL_SIZE.max, Math.max(BALL_SIZE.min, size)) : BALL_SIZE.initial;
+}
+
+function renderBallSize() {
+    const slider = $('<input type="range" aria-label="悬浮球大小">')
+        .attr({ min: BALL_SIZE.min, max: BALL_SIZE.max, step: 1 }).val(favoriteBallSize());
+    const value = $('<output></output>').text(`${favoriteBallSize()} px`);
+    slider.on('input', function () {
+        settingsAccessor().favoriteBallSize = this.valueAsNumber;
+        value.text(`${this.value} px`);
+        notifyChange('favoriteBallSize', this.valueAsNumber);
+    });
+    return $('<span class="ocs-ball-size"></span>').append(slider, value);
+}
+
+let quickTagsAvailable = false;
+
+export function setQuickTagsAvailable(available) {
+    if (quickTagsAvailable === available) return;
+    quickTagsAvailable = available;
+    $('#ocs_feature_settings .ocs-quick-tags-setting').prop('hidden', !available);
 }
 
 /** One feature: a master switch, and the sub-settings it reveals. */

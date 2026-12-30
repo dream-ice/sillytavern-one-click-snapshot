@@ -20,6 +20,7 @@ import {
     this_chid,
 } from '../../../../script.js';
 import { extension_settings, saveMetadataDebounced } from '../../../extensions.js';
+import { selected_group } from '../../../group-chats.js';
 import { accountStorage } from '../../../util/AccountStorage.js';
 import { getWorldInfoSettings, loadWorldInfo, onWorldInfoChange, saveWorldInfo, setWIOriginalDataValue, world_names } from '../../../world-info.js';
 import { PAGINATION_TEMPLATE, getCharaFilename, getSortableDelay, localizePagination, paginationDropdownChangeHandler, renderPaginationDropdown } from '../../../utils.js';
@@ -30,20 +31,21 @@ import { SECRET_KEYS, rotateSecret, secret_state } from '../../../secrets.js';
 import { getConnectedPersonas, getUserAvatars, setPersonaDescription, setPersonaLockState, setUserAvatar, user_avatar } from '../../../personas.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup } from '../../../popup.js';
 import { allowPresetScripts, allowScopedScripts, disallowPresetScripts, disallowScopedScripts, getCurrentPresetAPI, getCurrentPresetName, getScriptsByType, isPresetScriptsAllowed, isScopedScriptsAllowed, saveScriptsByType, SCRIPT_TYPES } from '../../regex/engine.js';
-import { DiffMatchPatch } from '../../../../lib.js';
+import { DiffMatchPatch, Popper } from '../../../../lib.js';
 import { installPersonaManager, setPersonaManagerEnabled } from './persona-manager.js';
-import { feature, initFeatures, installFeatureSettings, onFeatureChange } from './settings-panel.js';
+import { favoriteBallSize, feature, initFeatures, installFeatureSettings, onFeatureChange, setQuickTagsAvailable } from './settings-panel.js';
+import { installQuickTagsBridge } from './quick-tags.js';
 
 const EXTENSION_KEY = 'one_click_snapshot';
 const METADATA_KEY = 'one_click_snapshot';
 const $ = window.jQuery;
-let applying = false;
+let applying = null;
+let chatVisit = { key: null };
+let recentChatTarget = null;
 let versionAutoSyncTimer = null;
 let qrShortcutObserver = null;
 let qrShortcutRefreshQueued = false;
 let greetingSnapshotPending = null;
-let lastChatChangeId = null;
-let lastChatBindingApplication = null;
 let greetingGenerationStopped = false;
 let greetingDeferredCharacterDefaultChatId = null;
 let themeOptionObserver = null;
@@ -129,8 +131,7 @@ function settings() {
     for (const source of Object.keys(DEFAULT_CAPTURE_SCOPES.worldSources)) value.lastCaptureScopes.worldSources[source] ??= DEFAULT_CAPTURE_SCOPES.worldSources[source];
     value.lastCaptureScopes.regexSources ??= deepClone(DEFAULT_CAPTURE_SCOPES.regexSources);
     for (const source of Object.keys(DEFAULT_CAPTURE_SCOPES.regexSources)) value.lastCaptureScopes.regexSources[source] ??= DEFAULT_CAPTURE_SCOPES.regexSources[source];
-    // QR is now the sole entry point. Always restore it for existing settings
-    // that were created while the older optional switch still existed.
+    // Restore the QR entry for settings from before it became permanent.
     value.qrShortcutEnabled = true;
     return value;
 }
@@ -139,9 +140,34 @@ function binding() {
     chat_metadata[METADATA_KEY] ??= {};
     const value = chat_metadata[METADATA_KEY];
     // Compatibility with the first development build.
-    if (value.boundSnapshotId && !value.snapshotId) value.snapshotId = value.boundSnapshotId;
+    if (value.boundSnapshotId && !Object.hasOwn(value, 'snapshotId')) value.snapshotId = value.boundSnapshotId;
     if (value.enabled === undefined) value.enabled = true;
     return value;
+}
+
+// A branch copies all plugin metadata, but SillyTavern replaces main_chat
+// with its immediate parent. A rename leaves that parent unchanged.
+function inheritedBinding(value) {
+    return Boolean(chat_metadata.main_chat && value?.snapshotId && value.bindingParent !== chat_metadata.main_chat);
+}
+
+function skipInheritedBinding(value) {
+    return inheritedBinding(value) && !feature('snapshot.inheritBranch');
+}
+
+function lastAppliedHere() {
+    const value = chat_metadata?.[METADATA_KEY];
+    if (chat_metadata.main_chat && value?.appliedParent !== chat_metadata.main_chat) return null;
+    return value?.lastAppliedSnapshotId;
+}
+
+function chatOwner() {
+    return selected_group ? `group:${selected_group}` : `character:${currentCharacter()?.avatar ?? ''}`;
+}
+
+function currentChatKey() {
+    const id = getCurrentChatId();
+    return id ? `${chatOwner()}\u0000${id}` : '';
 }
 
 function currentCharacter() {
@@ -186,7 +212,17 @@ function whenSnapshot(handler) {
  * Called at start-up and again whenever a switch moves, which is what makes the
  * settings take effect without a reload.
  */
-function applyFeatureState() {
+function applyFeatureState(key) {
+    if (key === 'favoriteBallSize') {
+        favoriteBall?.resize();
+        return;
+    }
+    if (!feature('snapshot')) {
+        chatVisit = { key: null };
+        recentChatTarget = null;
+        greetingSnapshotPending = null;
+        greetingDeferredCharacterDefaultChatId = null;
+    }
     renderQrShortcut();
 
     const versionOn = feature('version');
@@ -197,6 +233,9 @@ function applyFeatureState() {
     if (versionOn) installVersionMenu();
     else $('#one_click_snapshot_character_versions, #one_click_snapshot_persona_versions').remove();
 
+    refreshSnapshotShortcuts();
+    syncFavoriteBall();
+    refreshQuickTags();
     setPersonaManagerEnabled(feature('persona'));
     refreshVersionIndicators();
 }
@@ -1391,7 +1430,7 @@ function applyProxyPreset(name) {
     return true;
 }
 
-async function applyApiState(state) {
+async function applyApiState(state, isCurrent) {
     if (!state?.chatCompletion) return false;
     let changed = false;
     if (main_api !== 'openai') {
@@ -1413,6 +1452,7 @@ async function applyApiState(state) {
     changed = applyOpenAIConnectionState(state.chatCompletion.values) || changed;
     if (source === 'custom') changed = (await applyCustomConnection(state.chatCompletion.customConnection)) || changed;
     for (const type of API_TEMPLATE_TYPES) {
+        if (!isCurrent()) return false;
         changed = (await selectPresetReference(type, state.templates?.[type])) || changed;
     }
     return changed;
@@ -1511,7 +1551,7 @@ async function hydrateNativeTheme(name) {
     }
 }
 
-async function applyTheme(state) {
+async function applyTheme(state, isCurrent) {
     const name = themeNameFromPayload({ theme: state });
     if (!name) return false;
     const select = $('#themes');
@@ -1521,6 +1561,7 @@ async function applyTheme(state) {
     }
     if (String(select.val()) === name) return false;
     await hydrateNativeTheme(name);
+    if (!isCurrent()) return false;
     // Theme Manager listens with addEventListener rather than jQuery. Match
     // its own switching path so the manager's selected tile, background hook,
     // and SillyTavern's complete native theme application all stay in sync.
@@ -1745,7 +1786,7 @@ function refreshRegexPanel() {
     $('#regex_preset_toggle').prop('checked', isPresetScriptsAllowed(getCurrentPresetAPI(), getCurrentPresetName()));
 }
 
-async function reloadChatForRegexChange() {
+async function reloadChatForRegexChange(isCurrent) {
     const chatId = String(getCurrentChatId() ?? '');
     if (!chatId) return;
     // SillyTavern's reload mutex deliberately drops a request while another
@@ -1755,19 +1796,21 @@ async function reloadChatForRegexChange() {
     for (let attempt = 0; attempt < 3; attempt++) {
         let waitCount = 0;
         while (reloadChatMutex.isBusy && waitCount++ < 100) {
+            if (!isCurrent()) return;
             await new Promise(resolve => setTimeout(resolve, 50));
         }
-        if (String(getCurrentChatId() ?? '') !== chatId) return;
+        if (!isCurrent()) return;
         await reloadCurrentChat();
         if (!reloadChatMutex.isBusy) return;
     }
 }
 
-async function applyRegex(state) {
+async function applyRegex(state, isCurrent) {
     if (!state?.sources) return;
     const context = state.context ?? {};
     let changed = false;
     changed = await applyRegexSource(SCRIPT_TYPES.GLOBAL, state.sources.global) || changed;
+    if (!isCurrent()) return;
 
     const character = currentCharacter();
     if (state.sources.scoped && context.characterAvatar && context.characterAvatar === character?.avatar) {
@@ -1778,6 +1821,7 @@ async function applyRegex(state) {
             changed = true;
         }
         changed = await applyRegexSource(SCRIPT_TYPES.SCOPED, state.sources.scoped) || changed;
+        if (!isCurrent()) return;
     }
 
     const api = getCurrentPresetAPI();
@@ -1791,14 +1835,14 @@ async function applyRegex(state) {
         }
         changed = await applyRegexSource(SCRIPT_TYPES.PRESET, state.sources.preset) || changed;
     }
-    if (changed) {
+    if (changed && isCurrent()) {
         refreshRegexPanel();
         // Match the native regex panel: message DOM has already been
         // transformed by the previous rule set, so it must be rendered from
         // the stored chat once after any actual regex-state change. The
         // helper waits out a concurrent native reload instead of losing this
         // request to SillyTavern's non-queueing reload mutex.
-        await reloadChatForRegexChange();
+        await reloadChatForRegexChange(isCurrent);
     }
 }
 
@@ -1833,7 +1877,7 @@ async function applyCharacter(state, versionId = null, { persist = true } = {}) 
     refreshVersionIndicators();
 }
 
-async function applyPersona(state, versionId = null) {
+async function applyPersona(state, versionId = null, isCurrent = null) {
     if (!state?.avatar) return;
     power_user.personas ??= {};
     power_user.persona_descriptions ??= {};
@@ -1850,13 +1894,14 @@ async function applyPersona(state, versionId = null) {
     power_user.persona_description_role = descriptor.role ?? power_user.persona_description_role;
     power_user.persona_description_lorebook = descriptor.lorebook ?? power_user.persona_description_lorebook;
     await setUserAvatar(state.avatar, { toastPersonaNameChange: false });
+    if (isCurrent && !isCurrent()) return;
     setPersonaDescription();
     saveSettingsDebounced();
     if (versionId) syncVersionAvatarToGallery('persona', currentPersonaVersion());
     refreshVersionIndicators();
 }
 
-async function applyWorldInfo(state, { excludedSources = new Set() } = {}) {
+async function applyWorldInfo(state, { excludedSources, isCurrent }) {
     if (!state) return;
     // Read once per apply rather than per entry.
     const restoreStrategies = feature('snapshot.worldEntryStrategy');
@@ -1868,12 +1913,14 @@ async function applyWorldInfo(state, { excludedSources = new Set() } = {}) {
         onWorldInfoChange('__notSlashCommand__');
     }
     for (const book of state.books ?? []) {
+        if (!isCurrent()) return;
         const sources = Array.isArray(book.sources) ? book.sources : [];
         // A book can be mounted from several places. Keep it when at least
         // one of those places is compatible with the current chat.
         if (sources.length && !sources.some(source => !excludedSources.has(source))) continue;
         if (!world_names.includes(book.name)) continue;
         let data = await loadWorldInfo(book.name);
+        if (!isCurrent()) return;
         if (!data?.entries) continue;
         const orderedUids = Object.entries(data.entries)
             .sort(([, a], [, b]) => Number(a?.displayIndex ?? 0) - Number(b?.displayIndex ?? 0))
@@ -1911,12 +1958,14 @@ async function applyWorldInfo(state, { excludedSources = new Set() } = {}) {
                 // sequential settings writes.
                 if (current.enabled === gate.enabled) continue;
                 await ptSetGate(book.name, gate.id, !gate.enabled);
+                if (!isCurrent()) return;
                 gatesChanged = true;
             }
             if (gatesChanged) {
                 // PT's setter persists grouping metadata. Reload before editing
                 // entry switches so stale data cannot overwrite that metadata.
                 data = await loadWorldInfo(book.name);
+                if (!isCurrent()) return;
             }
         } else if (savedGates.length && !hasGateControl) {
             // Some builds do not expose group switches. Keep their grouping
@@ -1964,7 +2013,7 @@ function snapshotPresetValue(manager, state) {
     return option.length ? { found: true, value: option.val() } : { found: false, value: null };
 }
 
-async function applyPreset(state) {
+async function applyPreset(state, isCurrent) {
     if (!state || state.api !== main_api) return;
     const manager = getPresetManager();
     const selectedValue = manager?.getSelectedPreset();
@@ -1984,6 +2033,7 @@ async function applyPreset(state) {
             : null;
         manager.selectPreset(targetPreset.value);
         if (presetLoaded) await presetLoaded;
+        if (!isCurrent()) return;
     }
     applyPresetParameters(state.parameters);
     const savedPromptEntries = Array.isArray(state.promptEntries)
@@ -2549,8 +2599,9 @@ function currentAppliedSnapshotId() {
     // A manually applied snapshot is a chat state too, even when it is not
     // configured as this chat's automatic binding. Keep that state in the
     // chat metadata so reopening the library still puts it first.
-    if (chatState.lastAppliedSnapshotId && getSnapshot(chatState.lastAppliedSnapshotId)) return chatState.lastAppliedSnapshotId;
-    if (chatState.enabled !== false && chatState.snapshotId && getSnapshot(chatState.snapshotId)) return chatState.snapshotId;
+    const lastId = lastAppliedHere();
+    if (lastId && getSnapshot(lastId)) return lastId;
+    if (!skipInheritedBinding(chatState) && chatState.enabled !== false && chatState.snapshotId && getSnapshot(chatState.snapshotId)) return chatState.snapshotId;
     return null;
 }
 
@@ -2630,7 +2681,7 @@ async function applySnapshotCharacterVersion(payload, options) {
     await applyCharacter(version.data, version.id, options);
 }
 
-async function applySnapshotPersonaVersion(payload) {
+async function applySnapshotPersonaVersion(payload, isCurrent) {
     const versionId = payload?.versionId;
     if (!versionId) return;
     const version = personaVersions().find(item => item.id === versionId);
@@ -2638,7 +2689,8 @@ async function applySnapshotPersonaVersion(payload) {
         toastr.warning(`找不到用户版本“${payload.versionName ?? versionId}”，已跳过该部分。`, '一键快照');
         return;
     }
-    await applyPersona(version.data, version.id);
+    await applyPersona(version.data, version.id, isCurrent);
+    if (!isCurrent()) return;
     // applyPersona restores the descriptor saved with the version, title and
     // all, so whatever label was there when the version was saved comes back.
     // The version manager re-mirrors the name straight after; this path has to
@@ -2681,6 +2733,9 @@ function snapshotCanBindCurrentChat(snapshot, { notify = false, allowUserChange 
 
 async function applySnapshot(snapshot, { silent = false, skipMismatchPrompt = false, excludeChatWorldbook = false, persistCharacter = true, allowThemeOverride = false } = {}) {
     if (!snapshot || applying) return false;
+    const visit = chatVisit;
+    const key = currentChatKey();
+    const isCurrent = () => visit === chatVisit && key === currentChatKey() && feature('snapshot');
     const compatibility = applyCompatibility(snapshot, { allowThemeOverride });
     const incompatible = [];
     if (compatibility.characterMismatch) incompatible.push(`角色内容（${compatibility.requirements.characterName}）`);
@@ -2692,7 +2747,7 @@ async function applySnapshot(snapshot, { silent = false, skipMismatchPrompt = fa
             '部分快照内容不匹配',
             `“${snapshot.name}”中的${incompatible.join('、')}不属于当前聊天。是否仅应用兼容内容（例如预设、全局世界书）？`,
         );
-        if (!confirmed) return false;
+        if (!confirmed || applying || !isCurrent()) return false;
     }
 
     const excludedSources = new Set();
@@ -2704,7 +2759,7 @@ async function applySnapshot(snapshot, { silent = false, skipMismatchPrompt = fa
     if (compatibility.chatMismatch) excludedSources.add('聊天世界书');
     if (excludeChatWorldbook) excludedSources.add('聊天世界书');
 
-    applying = true;
+    applying = visit;
     try {
         const payload = snapshot.payload ?? {};
         // Character versions only replace the description. Opening greetings
@@ -2712,17 +2767,20 @@ async function applySnapshot(snapshot, { silent = false, skipMismatchPrompt = fa
         if (snapshot.scopes?.character && !compatibility.characterMismatch) {
             await applySnapshotCharacterVersion(payload.character, { persist: persistCharacter });
         }
-        if (snapshot.scopes?.persona && !compatibility.personaMismatch) await applySnapshotPersonaVersion(payload.persona);
-        if (snapshot.scopes?.theme && !compatibility.themeMismatch) await applyTheme(payload.theme);
-        if (snapshot.scopes?.worldInfo) await applyWorldInfo(payload.worldInfo, { excludedSources });
+        if (snapshot.scopes?.persona && !compatibility.personaMismatch && isCurrent()) await applySnapshotPersonaVersion(payload.persona, isCurrent);
+        if (snapshot.scopes?.theme && !compatibility.themeMismatch && isCurrent()) await applyTheme(payload.theme, isCurrent);
+        if (snapshot.scopes?.worldInfo && isCurrent()) await applyWorldInfo(payload.worldInfo, { excludedSources, isCurrent });
         // Loading a native preset may restore its own linked connection and
         // start a status check. Apply it first; the snapshot's Chat
         // Completion state must be the final authority when both scopes are
         // selected (for example, “preset A + API B”).
-        if (snapshot.scopes?.preset) await applyPreset(payload.preset);
-        if (snapshot.scopes?.api) await applyApiState(payload.api);
-        if (snapshot.scopes?.regex) await applyRegex(payload.regex);
-        binding().lastAppliedSnapshotId = snapshot.id;
+        if (snapshot.scopes?.preset && isCurrent()) await applyPreset(payload.preset, isCurrent);
+        if (snapshot.scopes?.api && isCurrent()) await applyApiState(payload.api, isCurrent);
+        if (snapshot.scopes?.regex && isCurrent()) await applyRegex(payload.regex, isCurrent);
+        if (!isCurrent()) return false;
+        const value = binding();
+        value.lastAppliedSnapshotId = snapshot.id;
+        value.appliedParent = chat_metadata.main_chat ?? null;
         // Powers the "最近应用" ordering in the library.
         snapshot.appliedAt = Date.now();
         saveSettingsDebounced();
@@ -2734,37 +2792,48 @@ async function applySnapshot(snapshot, { silent = false, skipMismatchPrompt = fa
         return true;
     } catch (error) {
         console.error('[One-click Snapshot]', error);
-        toastr.error(`应用失败：${error.message}`, '一键快照');
+        if (isCurrent()) toastr.error(`应用失败：${error.message}`, '一键快照');
         return false;
     } finally {
-        applying = false;
+        applying = null;
+        if (chatVisit.queued) {
+            chatVisit.queued = false;
+            void applyChatVisit(chatVisit).catch(error => console.error('[One-click Snapshot]', error));
+        }
     }
 }
 
-async function bindSnapshotPersonaToChat(snapshot) {
+async function bindSnapshotPersonaToChat(snapshot, isCurrent) {
     const personaAvatar = snapshotRequirements(snapshot).personaAvatar;
     if (!personaAvatar || chat_metadata.persona === personaAvatar) return true;
     // Use SillyTavern's native chat-lock path. It updates the current persona,
     // replaces any previous chat lock, and refreshes the native lock UI.
     if (user_avatar !== personaAvatar) await setUserAvatar(personaAvatar, { toastPersonaNameChange: false, navigateToCurrent: true });
+    if (!isCurrent()) return false;
     await setPersonaLockState(true, 'chat');
     return chat_metadata.persona === personaAvatar;
 }
 
 async function bindSnapshot(snapshotId, { userMode: requestedUserMode = null } = {}) {
+    const visit = chatVisit;
+    const key = currentChatKey();
+    const isCurrent = () => visit === chatVisit && key === currentChatKey();
     const snapshot = snapshotId ? getSnapshot(snapshotId) : null;
     if (snapshotId && !snapshot) return false;
     if (snapshot && !snapshotCanBindCurrentChat(snapshot, { notify: true, allowUserChange: requestedUserMode === null })) return false;
     if (snapshot) {
         const userMode = requestedUserMode ?? await chooseChatBindingUserMode(snapshot, snapshotRequirements(snapshot));
-        if (userMode === null) return false;
-        if (userMode === 'lock' && !await bindSnapshotPersonaToChat(snapshot)) {
+        if (userMode === null || !isCurrent()) return false;
+        if (userMode === 'lock' && !await bindSnapshotPersonaToChat(snapshot, isCurrent)) {
+            if (!isCurrent()) return false;
             toastr.error('无法将该用户绑定到当前聊天。', '一键快照');
             return false;
         }
+        if (!isCurrent()) return false;
     }
     const value = binding();
     value.snapshotId = snapshotId || null;
+    value.bindingParent = chat_metadata.main_chat ?? null;
     value.enabled = true;
     delete value.compatibleOnly;
     rememberCurrentChatBinding(snapshotId);
@@ -2778,6 +2847,7 @@ function bindCompatibleSnapshot(snapshotId) {
     if (!snapshot) return false;
     const value = binding();
     value.snapshotId = snapshot.id;
+    value.bindingParent = chat_metadata.main_chat ?? null;
     value.enabled = true;
     // A greeting can deliberately opt into only the pieces compatible with
     // the selected chat's user. Keep that decision after it becomes a normal
@@ -2800,7 +2870,7 @@ function currentChatReference() {
     const id = getCurrentChatId();
     if (!id) return null;
     const details = getCurrentChatDetails();
-    return { id: String(id), name: String(details?.sessionName || id), integrity: chat_metadata?.integrity ?? null };
+    return { id: String(id), name: String(details?.sessionName || id), owner: chatOwner() };
 }
 
 function rememberCurrentChatBinding(snapshotId) {
@@ -2808,44 +2878,48 @@ function rememberCurrentChatBinding(snapshotId) {
     if (!chat) return;
     const bindings = settings().snapshotBindings;
     for (const [id, chats] of Object.entries(bindings)) {
-        bindings[id] = (chats ?? []).filter(item => item?.id !== chat.id && (!chat.integrity || item?.integrity !== chat.integrity));
+        // Branches and their parents share the same native integrity token.
+        bindings[id] = (chats ?? []).filter(item => item?.id !== chat.id || (item.owner && item.owner !== chat.owner));
         if (!bindings[id].length) delete bindings[id];
     }
     if (!snapshotId) return;
+    if (inheritedBinding(chat_metadata[METADATA_KEY])) chat.inherited = true;
     bindings[snapshotId] ??= [];
     bindings[snapshotId].push(chat);
 }
 
 function snapshotChatBindings(snapshotId) {
-    return settings().snapshotBindings[snapshotId] ?? [];
+    const chats = settings().snapshotBindings[snapshotId] ?? [];
+    if (feature('snapshot.inheritBranch')) return chats;
+    return chats.filter(chat => !chat.inherited);
 }
 
 function normalizeChatFileName(name) {
     return String(name ?? '').replace(/\.jsonl$/i, '');
 }
 
-function updateChatBindingAfterRename({ oldFileName, newFileName }) {
+function updateChatBindingAfterRename({ oldFileName, newFileName, avatarId, groupId }) {
     const oldId = normalizeChatFileName(oldFileName);
     const newId = normalizeChatFileName(newFileName);
     if (!oldId || !newId || oldId === newId) return;
-    const current = currentChatReference();
+    const owner = groupId ? `group:${groupId}` : `character:${avatarId}`;
     let changed = false;
     for (const [snapshotId, chats] of Object.entries(settings().snapshotBindings)) {
         const updated = (chats ?? []).map(chat => {
-            if (chat?.id !== oldId) return chat;
+            if (chat?.id !== oldId || (chat.owner && chat.owner !== owner)) return chat;
             changed = true;
             return {
                 ...chat,
                 id: newId,
                 name: newId,
-                integrity: current?.id === newId ? current.integrity : chat.integrity ?? null,
+                owner,
             };
         });
         // A rename may race with CHAT_CHANGED, which can already have added
         // the new filename. Keep one record per current filename.
         const unique = new Map();
         for (const chat of updated) {
-            if (chat?.id) unique.set(chat.id, chat);
+            if (chat?.id) unique.set(`${chat.owner ?? ''}\u0000${chat.id}`, chat);
         }
         if (unique.size !== updated.length) changed = true;
         settings().snapshotBindings[snapshotId] = [...unique.values()];
@@ -2856,6 +2930,7 @@ function updateChatBindingAfterRename({ oldFileName, newFileName }) {
 async function pruneMissingCharacterChatBindings() {
     const character = currentCharacter();
     if (!character?.avatar) return false;
+    const owner = chatOwner();
     let knownChats;
     try {
         knownChats = await getPastCharacterChats(this_chid);
@@ -2871,7 +2946,7 @@ async function pruneMissingCharacterChatBindings() {
         // or a group chat's binding.
         if (!requirements.needsCharacter || requirements.characterAvatar !== character.avatar) continue;
         const chats = settings().snapshotBindings[snapshot.id] ?? [];
-        const remaining = chats.filter(chat => existingIds.has(chat?.id));
+        const remaining = chats.filter(chat => (chat.owner && chat.owner !== owner) || existingIds.has(chat?.id));
         if (remaining.length === chats.length) continue;
         if (remaining.length) settings().snapshotBindings[snapshot.id] = remaining;
         else delete settings().snapshotBindings[snapshot.id];
@@ -4961,6 +5036,7 @@ async function openVersionManager(type) {
     renderMirrorButton();
     render();
     await showOcsPopup(root);
+    refreshSnapshotShortcuts();
     $(nativeSelector).off('input.oneClickSnapshotVersion');
     $(document).off('oneClickSnapshotVersionAutoSynced.oneClickSnapshotVersionUi', autoSyncRenderHandler);
 }
@@ -5010,6 +5086,557 @@ const SNAPSHOT_SCOPE_TAGS = [
     ['api', 'API'],
     ['regex', '正则'],
 ];
+
+// Keep the original snapshot intact, including all its world/regex sources.
+function singleScopeSnapshots() {
+    const byScope = new Map();
+    if (!feature('snapshot.quickSwitch')) return byScope;
+    for (const snapshot of settings().snapshots) {
+        const keys = heldScopes(snapshot.scopes);
+        if (keys.length !== 1) continue;
+        const key = keys[0];
+        if (VERSION_SCOPES.has(key)) continue;
+        const state = snapshot.payload?.[key];
+        if (!state || (key === 'preset' && state.api !== main_api)) continue;
+        if (!byScope.has(key)) byScope.set(key, []);
+        byScope.get(key).push(snapshot);
+    }
+    return byScope;
+}
+
+let snapshotMenu = null;
+let favoriteBall = null;
+
+function snapshotFavoriteButton(snapshot) {
+    const star = $('<button type="button" class="ocs-favorite-star"><i aria-hidden="true"></i></button>');
+    function render() {
+        const active = Boolean(snapshot.favoriteAt);
+        const title = active ? '移出常用快照' : '加入常用快照';
+        star.attr({ title, 'aria-label': `${title} · ${snapshot.name}`, 'aria-pressed': String(active) });
+        star.children('i').attr('class', active ? 'fa-solid fa-star' : 'fa-regular fa-star');
+    }
+    star.on('click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (snapshot.favoriteAt) delete snapshot.favoriteAt;
+        else snapshot.favoriteAt = Date.now();
+        saveSettingsDebounced();
+        render();
+        refreshQuickTags();
+    });
+    render();
+    return star;
+}
+
+function syncFavoriteBall() {
+    if (!feature('snapshot.favoriteBall')) {
+        favoriteBall?.destroy();
+        favoriteBall = null;
+        return;
+    }
+    if (favoriteBall) return;
+
+    const button = document.createElement('button');
+    button.id = 'ocs-favorite-ball';
+    button.type = 'button';
+    button.title = '常用快照';
+    button.setAttribute('aria-label', button.title);
+    button.setAttribute('aria-expanded', 'false');
+    button.innerHTML = '<i class="fa-solid fa-camera" aria-hidden="true"></i>';
+    document.body.append(button);
+
+    const events = new AbortController();
+    const viewport = window.visualViewport;
+    const clamp = n => Math.max(0, Math.min(1, n));
+    const saved = settings().favoriteBallPosition;
+    let x = Number.isFinite(saved?.x) ? clamp(saved.x) : 1;
+    let y = Number.isFinite(saved?.y) ? clamp(saved.y) : 0.65;
+    let drag = null;
+    let moved = false;
+
+    // Keep the saved position relative to the usable area across devices,
+    // rotation and keyboard changes. Only an actual drag saves a new position.
+    function bounds() {
+        const inset = 10;
+        return {
+            left: (viewport?.offsetLeft ?? 0) + inset,
+            top: (viewport?.offsetTop ?? 0) + inset,
+            width: Math.max(1, (viewport?.width ?? document.documentElement.clientWidth) - button.offsetWidth - 2 * inset),
+            height: Math.max(1, (viewport?.height ?? document.documentElement.clientHeight) - button.offsetHeight - 2 * inset),
+        };
+    }
+    function place(area = bounds()) {
+        button.style.left = `${Math.round(area.left + x * area.width)}px`;
+        button.style.top = `${Math.round(area.top + y * area.height)}px`;
+    }
+    function resize() {
+        place();
+        if (snapshotMenu?.button === button) snapshotMenu.update();
+    }
+    function setSize() {
+        button.style.setProperty('--ocs-ball-size', `${favoriteBallSize()}px`);
+        resize();
+    }
+    setSize();
+    window.addEventListener('resize', resize, { signal: events.signal });
+    viewport?.addEventListener('resize', resize, { signal: events.signal });
+    viewport?.addEventListener('scroll', resize, { signal: events.signal });
+
+    button.addEventListener('pointerdown', event => {
+        if (!event.isPrimary || event.button !== 0) return;
+        moved = false;
+        drag = { id: event.pointerId, startX: event.clientX, startY: event.clientY, x, y, area: bounds() };
+        button.setPointerCapture(event.pointerId);
+    });
+    button.addEventListener('pointermove', event => {
+        if (drag?.id !== event.pointerId) return;
+        const dx = event.clientX - drag.startX;
+        const dy = event.clientY - drag.startY;
+        if (!moved) {
+            if (Math.hypot(dx, dy) < 6) return;
+            moved = true;
+            if (snapshotMenu?.button === button) snapshotMenu.close();
+            button.classList.add('is-dragging');
+        }
+        x = clamp(drag.x + dx / drag.area.width);
+        y = clamp(drag.y + dy / drag.area.height);
+        place(drag.area);
+    });
+    function endDrag(event) {
+        if (drag?.id !== event.pointerId) return;
+        if (moved && event.type === 'pointerup') {
+            settings().favoriteBallPosition = { x, y };
+            saveSettingsDebounced();
+        } else {
+            ({ x, y } = drag);
+        }
+        drag = null;
+        button.classList.remove('is-dragging');
+        place();
+    }
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) button.addEventListener(type, endDrag);
+    button.addEventListener('click', event => {
+        if (moved && (event.detail !== 0 || event.pointerType)) return;
+        toggleSnapshotMenu(button, 'favorites');
+    });
+    favoriteBall = {
+        resize: setSize,
+        destroy() {
+            if (snapshotMenu?.button === button) snapshotMenu.close();
+            events.abort();
+            button.remove();
+        },
+    };
+}
+
+function shortcutChoices(key) {
+    if (key === 'favorites') {
+        if (!feature('snapshot.favoriteShortcuts')) return [];
+        return settings().snapshots.filter(item => item.favoriteAt).sort((a, b) => a.favoriteAt - b.favoriteAt);
+    }
+    return (singleScopeSnapshots().get(key) ?? []).sort(SNAPSHOT_SORTS[librarySort()].compare);
+}
+
+const QUICK_SAVE_SOURCE_SHORT_LABELS = {
+    worldInfo: [
+        ['global', '全局'],
+        ['characterMain', '角色主'],
+        ['characterExtra', '角色附加'],
+        ['user', '用户绑定'],
+        ['chat', '聊天'],
+    ],
+    regex: [
+        ['global', '全局'],
+        ['scoped', '角色局部'],
+        ['preset', '当前预设'],
+    ],
+};
+
+function singleScopeLabel(key) {
+    return SNAPSHOT_SCOPE_TAGS.find(([scope]) => scope === key)?.[1] ?? '';
+}
+
+function defaultSingleScopeSnapshotName(key, selectedSources = null) {
+    if (key === 'preset') {
+        const name = String(getPresetManager()?.getSelectedPresetName?.() ?? '').trim();
+        return name && name !== '未选择预设' ? name : '预设快照';
+    }
+    if (key === 'theme') {
+        return currentThemeName() || '美化快照';
+    }
+    if (key === 'api') {
+        const oai = SillyTavern.getContext().chatCompletionSettings;
+        const model = String(getChatCompletionModel(oai) ?? '').trim();
+        const source = String($('#chat_completion_source option:selected').text() || oai?.chat_completion_source || '').trim();
+        if (oai?.chat_completion_source === 'custom') {
+            const customLabel = String(captureCustomConnection(oai).secret?.label ?? '').trim();
+            if (customLabel && model) return `${customLabel} · ${model}`;
+            return model || customLabel || source || 'API快照';
+        }
+        return model || source || 'API快照';
+    }
+    if (key === 'worldInfo') {
+        const books = worldBookDescriptors(selectedSources ?? DEFAULT_CAPTURE_SCOPES.worldSources);
+        if (books.length === 1) return books[0].name;
+        if (books.length > 1) return `${books[0].name} 等${books.length}本`;
+        return '世界书快照';
+    }
+    if (key === 'regex') {
+        const sources = selectedSources ?? DEFAULT_CAPTURE_SCOPES.regexSources;
+        const active = Object.keys(REGEX_SOURCE_LABELS).filter(source => sources?.[source]);
+        if (active.length === 1) {
+            if (active[0] === 'scoped' && currentCharacter()?.name) return `${currentCharacter().name} 局部正则`;
+            if (active[0] === 'preset') {
+                const presetName = String(getCurrentPresetName() ?? '').trim();
+                if (presetName) return `${presetName} 预设正则`;
+            }
+            return REGEX_SOURCE_LABELS[active[0]];
+        }
+        const shortLabels = { global: '全局', scoped: '局部', preset: '预设' };
+        return active.length ? `${active.map(source => shortLabels[source]).join('+')}正则` : '正则快照';
+    }
+    return `${singleScopeLabel(key) || '单范围'}快照`;
+}
+
+function uniqueQuickSnapshotName(baseName) {
+    const clean = String(baseName ?? '').trim() || '快照';
+    const existing = new Set(settings().snapshots.map(item => String(item.name ?? '').trim()));
+    if (!existing.has(clean)) return clean;
+    let index = 2;
+    while (existing.has(`${clean} (${index})`)) index += 1;
+    return `${clean} (${index})`;
+}
+
+function toggleSnapshotMenu(button, key) {
+    const wasOpen = snapshotMenu?.button === button;
+    snapshotMenu?.close();
+    if (wasOpen || applying) return;
+    const favorites = key === 'favorites';
+    if (!favorites && !feature('snapshot.quickSwitch')) return refreshSnapshotShortcuts();
+
+    const scopeLabel = singleScopeLabel(key);
+    const menu = $('<section class="list-group ocs-snapshot-menu"></section>').attr('aria-label', button.title);
+    if (favorites) menu.addClass('ocs-favorite-menu');
+    else menu.addClass('ocs-scope-menu');
+    const events = new AbortController();
+    let mode = 'list';
+    let busy = false;
+    let listEl = null;
+
+    // Native drawers close on a press outside their DOM subtree.
+    menu.on('touchstart mousedown', event => event.stopPropagation());
+    menu.appendTo(button.closest('dialog') ?? document.body);
+    let placement = 'bottom';
+    if (favorites) {
+        const rect = button.getBoundingClientRect();
+        const spaceRight = document.documentElement.clientWidth - rect.right;
+        const fitsBeside = Math.max(rect.left, spaceRight) >= Math.max(menu[0].offsetWidth, 220) + 13;
+        placement = fitsBeside ? (rect.left > spaceRight ? 'left' : 'right') : 'bottom';
+    }
+    const position = Popper.createPopper(button, menu[0], {
+        strategy: 'fixed',
+        placement,
+        modifiers: [
+            { name: 'offset', options: { offset: [0, 5] } },
+            { name: 'preventOverflow', options: { padding: 8, altAxis: true } },
+        ],
+    });
+    const close = () => {
+        events.abort();
+        position.destroy();
+        menu.remove();
+        button.setAttribute('aria-expanded', 'false');
+        snapshotMenu = null;
+    };
+
+    const renderListView = ({ focusId = null } = {}) => {
+        mode = 'list';
+        menu.removeClass('is-saving').empty();
+        const choices = shortcutChoices(key);
+        const lastId = lastAppliedHere();
+        const list = $('<section class="ocs-snapshot-options"></section>');
+        listEl = list;
+
+        const header = $('<header></header>').append($('<strong></strong>').text(favorites ? '常用快照' : `${scopeLabel}快照`));
+        let headerAction;
+        if (favorites) {
+            headerAction = $('<button type="button" title="管理常用快照"><i class="fa-solid fa-pen-to-square" aria-hidden="true"></i>管理</button>');
+            headerAction.on('click', () => {
+                close();
+                void openSnapshotPopup({ library: true });
+            });
+        } else {
+            headerAction = $('<button type="button" class="ocs-menu-create"></button>')
+                .attr('title', `保存当前${scopeLabel}状态为新快照`)
+                .append('<i class="fa-solid fa-plus" aria-hidden="true"></i>', document.createTextNode('保存'));
+            headerAction.on('click', () => {
+                if (busy) return;
+                renderSaveView();
+            });
+        }
+        menu.append(header.append(headerAction));
+
+        if (!choices.length) {
+            list.append($('<p></p>').text(favorites ? '在快照库点 ☆ 添加常用快照' : `还没有${scopeLabel}快照，点右上角「保存」记录当前状态`));
+        }
+
+        let focusTarget = null;
+        const rows = choices.map(snapshot => {
+            const applyBtn = $('<button type="button" class="list-group-item"></button>');
+            applyBtn.append($('<span></span>').text(snapshot.name));
+            if (snapshot.group) applyBtn.append($('<small></small>').text(snapshot.group));
+            if (snapshot.id === lastId) applyBtn.append('<i class="fa-solid fa-check" title="最近应用"></i>');
+            applyBtn.on('click', async () => {
+                if (busy) return;
+                close();
+                button.focus({ preventScroll: true });
+                const chosen = shortcutChoices(key).find(item => item.id === snapshot.id);
+                if (!chosen) return refreshSnapshotShortcuts();
+                if (!hasSnapshotScope(chosen.scopes ?? {})) return toastr.info('这份快照还没有记录范围。', '一键快照');
+                if (key === 'preset' && !snapshotPresetValue(getPresetManager(), chosen.payload.preset).found) {
+                    toastr.warning('找不到快照中的预设。', '一键快照');
+                    return;
+                }
+                await applySnapshot(chosen);
+            });
+            if (snapshot.id === focusId) focusTarget = applyBtn;
+
+            let container = applyBtn;
+            if (!favorites) {
+                applyBtn.addClass('ocs-snapshot-apply');
+                const refreshBtn = $('<button type="button" class="ocs-snapshot-row-action ocs-snapshot-refresh"><i class="fa-solid fa-rotate" aria-hidden="true"></i></button>')
+                    .attr({ title: `用当前状态更新「${snapshot.name}」`, 'aria-label': `更新快照 · ${snapshot.name}` });
+                refreshBtn.on('click', async event => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (busy || applying) return;
+                    const chosen = shortcutChoices(key).find(item => item.id === snapshot.id);
+                    if (!chosen) return renderListView();
+                    if (feature('snapshot.askScopeOnUpdate')) {
+                        close();
+                        if (await updateSnapshot(chosen)) refreshQuickTags();
+                        return;
+                    }
+                    busy = true;
+                    refreshBtn.attr('aria-busy', 'true').prop('disabled', true);
+                    refreshBtn.children('i').addClass('fa-spin');
+                    try {
+                        if (await updateSnapshot(chosen)) refreshQuickTags();
+                        if (snapshotMenu?.button === button && mode === 'list') renderListView({ focusId: chosen.id });
+                    } finally {
+                        busy = false;
+                    }
+                });
+                const deleteBtn = $('<button type="button" class="ocs-snapshot-row-action ocs-snapshot-delete"><i class="fa-solid fa-trash" aria-hidden="true"></i></button>')
+                    .attr({ title: `删除「${snapshot.name}」`, 'aria-label': `删除快照 · ${snapshot.name}` });
+                deleteBtn.on('click', async event => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (busy || applying) return;
+                    const chosen = shortcutChoices(key).find(item => item.id === snapshot.id);
+                    if (!chosen) return renderListView();
+                    close();
+                    if (!await Popup.show.confirm('删除快照', `删除“${chosen.name}”？角色、世界书和预设本身不会删除。`)) return;
+                    deleteSnapshotById(chosen.id);
+                    pruneSnapshotGroups();
+                    saveSettingsDebounced();
+                    saveMetadataDebounced();
+                    refreshQuickTags();
+                    toastr.success(`已删除：${chosen.name}`, '一键快照');
+                });
+                container = $('<div class="ocs-snapshot-row"></div>').append(applyBtn, refreshBtn, deleteBtn);
+            }
+            list.append(container);
+            return { container, applyBtn, text: `${snapshot.name} ${snapshot.group ?? ''}`.toLocaleLowerCase() };
+        });
+
+        if (choices.length > 7) {
+            const search = $('<input type="search" class="text_pole" placeholder="搜索快照或分组" aria-label="搜索快照或分组">');
+            const empty = $('<small hidden>没有匹配的快照</small>');
+            search.on('input', () => {
+                const query = String(search.val()).trim().toLocaleLowerCase();
+                for (const { container, text } of rows) container.prop('hidden', !text.includes(query));
+                empty.prop('hidden', rows.some(({ container }) => !container.prop('hidden')));
+                list.scrollTop(0);
+                position.update();
+            });
+            menu.append(search);
+            list.append(empty);
+        }
+        menu.append(list);
+        position.update();
+        (focusTarget ?? rows[0]?.applyBtn ?? headerAction)[0]?.focus({ preventScroll: true });
+    };
+
+    const renderSaveView = () => {
+        mode = 'save';
+        listEl = null;
+        menu.addClass('is-saving').empty();
+
+        const header = $('<header></header>');
+        const backBtn = $('<button type="button" class="ocs-menu-back" title="返回列表"><i class="fa-solid fa-arrow-left" aria-hidden="true"></i>返回</button>');
+        backBtn.on('click', () => {
+            if (!busy) renderListView();
+        });
+        header.append(backBtn, $('<strong></strong>').text(`保存${scopeLabel}快照`));
+
+        const form = $('<form class="ocs-quick-save-form"></form>');
+        const nameInput = $('<input type="text" class="text_pole ocs-quick-save-name">');
+        form.append($('<label class="ocs-quick-save-field"></label>').append('<span>名称</span>', nameInput));
+
+        const groupSelect = $('<select class="text_pole ocs-quick-save-group"></select>');
+        groupSelect.append('<option value="">未分组</option>');
+        for (const group of settings().snapshotGroups) groupSelect.append($('<option></option>').val(group).text(group));
+        groupSelect.append('<option value="__new__">+ 新建分组…</option>');
+        const newGroupInput = $('<input type="text" class="text_pole ocs-quick-save-new-group" placeholder="输入新分组名称" hidden>');
+        groupSelect.on('change', () => {
+            const creating = groupSelect.val() === '__new__';
+            newGroupInput.prop('hidden', !creating);
+            position.update();
+            if (creating) newGroupInput[0].focus({ preventScroll: true });
+        });
+        form.append($('<label class="ocs-quick-save-field"></label>').append('<span>分组</span>', groupSelect), newGroupInput);
+
+        const sourceConfig = SNAPSHOT_SCOPE_SOURCE_OPTIONS[key];
+        let sourceGrid = null;
+        const readSelectedSources = () => {
+            if (!sourceGrid) return null;
+            return Object.fromEntries(sourceGrid.find('input:checked').toArray().map(input => [input.value, true]));
+        };
+        const suggestedName = () => uniqueQuickSnapshotName(defaultSingleScopeSnapshotName(key, readSelectedSources()));
+        const syncPlaceholder = () => {
+            nameInput.attr('placeholder', suggestedName());
+        };
+
+        if (sourceConfig) {
+            const savedSources = settings().lastCaptureScopes?.[sourceConfig.sourcesKey] ?? {};
+            const hasSaved = Object.values(savedSources).some(Boolean);
+            const initialSources = hasSaved ? savedSources : DEFAULT_CAPTURE_SCOPES[sourceConfig.sourcesKey];
+            const sourcesWrap = $('<div class="ocs-quick-save-sources"></div>');
+            sourcesWrap.append('<span class="ocs-quick-save-sources-label">来源</span>');
+            sourceGrid = $('<div class="ocs-quick-save-source-grid"></div>');
+            for (const [source, shortLabel] of QUICK_SAVE_SOURCE_SHORT_LABELS[key] ?? sourceConfig.options) {
+                const input = $('<input type="checkbox">').val(source).prop('checked', initialSources?.[source] === true);
+                input.on('change', syncPlaceholder);
+                sourceGrid.append($('<label class="checkbox_label ocs-scope"></label>').append(input, document.createTextNode(shortLabel)));
+            }
+            sourcesWrap.append(sourceGrid);
+            form.append(sourcesWrap);
+        }
+
+        const actions = $('<div class="ocs-quick-save-actions"></div>');
+        const submitBtn = $('<button type="submit" class="ocs-button ocs-primary ocs-quick-save-submit">保存</button>');
+        actions.append(submitBtn);
+        form.append(actions);
+
+        form.on('submit', async event => {
+            event.preventDefault();
+            if (busy) return;
+            const selectedSources = readSelectedSources();
+            if (sourceConfig && !Object.keys(selectedSources).length) {
+                toastr.warning('请至少选择一个来源。', '一键快照');
+                return;
+            }
+            const scopes = normalizedSnapshotScopes({
+                [key]: true,
+                ...(sourceConfig ? { [sourceConfig.sourcesKey]: selectedSources } : {}),
+            });
+            const group = groupSelect.val() === '__new__'
+                ? String(newGroupInput.val() ?? '').trim()
+                : String(groupSelect.val() ?? '');
+            const finalName = String(nameInput.val() ?? '').trim() || suggestedName();
+            busy = true;
+            submitBtn.prop('disabled', true);
+            try {
+                const snapshot = await createSnapshot(finalName, scopes, group);
+                if (!snapshot) return;
+                if (group && !settings().snapshotGroups.includes(group)) {
+                    settings().snapshotGroups.push(group);
+                    saveSettingsDebounced();
+                }
+                toastr.success(`已保存：${snapshot.name}`, '一键快照');
+                refreshQuickTags();
+                if (snapshotMenu?.button === button) renderListView({ focusId: snapshot.id });
+            } finally {
+                busy = false;
+                submitBtn.prop('disabled', false);
+            }
+        });
+
+        syncPlaceholder();
+        menu.append(header, form);
+        position.update();
+        nameInput[0].focus({ preventScroll: true });
+    };
+
+    snapshotMenu = { button, close, update: position.update };
+    button.setAttribute('aria-expanded', 'true');
+    const outside = event => {
+        if (!button.contains(event.target) && !menu[0].contains(event.target)) close();
+    };
+    const options = { capture: true, signal: events.signal };
+    document.addEventListener('pointerdown', outside, options);
+    document.addEventListener('focusin', outside, options);
+    menu.on('keydown', event => {
+        if (event.key === 'Escape') {
+            event.preventDefault();
+            event.stopPropagation();
+            if (mode === 'save') {
+                if (!busy) renderListView();
+            } else {
+                close();
+                button.focus({ preventScroll: true });
+            }
+        } else if (mode === 'list' && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+            event.preventDefault();
+            const visible = listEl?.find('button.list-group-item').filter((_, el) => !el.closest('[hidden]')).toArray() ?? [];
+            if (!visible.length) return;
+            const index = visible.indexOf(document.activeElement);
+            if (index === 0 && event.key === 'ArrowUp' && menu.children('input').length) {
+                menu.children('input')[0].focus();
+                return;
+            }
+            const next = event.key === 'ArrowDown' ? index + 1 : index > 0 ? index - 1 : visible.length - 1;
+            visible[next % visible.length]?.focus();
+        }
+    });
+    renderListView();
+}
+
+function refreshSnapshotShortcuts() {
+    snapshotMenu?.close();
+    const enabled = feature('snapshot.quickSwitch');
+    const presetApi = main_api === 'koboldhorde' ? 'kobold' : main_api;
+    const anchors = {
+        preset: presetApi === 'openai' ? '#update_oai_preset' : `#respective-presets-block [data-preset-manager-update="${CSS.escape(presetApi)}"]`,
+        worldInfo: '#WI_panel_pin_div ~ h3',
+        theme: '#ui-preset-update-button',
+        api: '#main_api',
+        regex: '#regex_preset_create, #regex_preset_update',
+    };
+    for (const [key, label] of SNAPSHOT_SCOPE_TAGS) {
+        const id = `ocs-switch-${key}`;
+        const existing = document.getElementById(id);
+        const anchor = enabled && anchors[key] && document.querySelector(anchors[key]);
+        if (!anchor) {
+            existing?.remove();
+            continue;
+        }
+        if (existing?.parentElement === anchor.parentElement) continue;
+        existing?.remove();
+        const title = `${label}快照`;
+        const button = $('<button type="button" class="menu_button ocs-snapshot-shortcut" aria-expanded="false"></button>')
+            .attr({ id, title, 'aria-label': title })
+            .append('<i class="fa-solid fa-camera" aria-hidden="true"></i>');
+        if (key === 'preset') button.addClass('menu_button_icon').children().addClass('fa-fw');
+        if (['theme', 'worldInfo', 'api'].includes(key)) button.addClass('margin0');
+        button.on('keydown', event => {
+            if (event.key === 'Enter') event.stopPropagation();
+        }).on('click', () => toggleSnapshotMenu(button[0], key));
+        if (['preset', 'theme', 'regex'].includes(key)) anchor.before(button[0]);
+        else anchor.after(button[0]);
+    }
+}
 
 function removeSnapshotScope(snapshot, key) {
     snapshot.scopes ??= {};
@@ -6482,7 +7109,6 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
     {
         const buildPresetView = () => {
             const presetName = payload.preset?.presetName || '未选择预设';
-            const presetLabel = `预设：${presetName}`;
             const manager = getPresetManager();
             const selectedPreset = manager?.getCompletionPresetByName?.(presetName);
             const livePromptGroups = getPresetPromptGroups(SillyTavern.getContext().chatCompletionSettings, selectedPreset);
@@ -6490,7 +7116,7 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
             const nodes = [];
             const groups = new Map();
             const enabledEntries = (payload.preset?.promptEntries ?? []).filter(entry => entry.enabled);
-            const presetDrawer = makeDrawer('ocs-content-section ocs-content-preset', '预设内容', presetLabel);
+            const presetDrawer = makeDrawer('ocs-content-section ocs-content-preset', '预设内容', presetName);
             const presetBody = drawerBody(presetDrawer);
             const parameterLines = presetParameterLines(payload.preset?.parameters);
             const parameterDrawer = makeDrawer('ocs-content-preset-section', '预设参数', parameterLines.length ? `${parameterLines.length} 项` : '');
@@ -7116,14 +7742,64 @@ function librarySort() {
     return Object.hasOwn(SNAPSHOT_SORTS, stored) ? stored : 'updated-desc';
 }
 
-/** The snapshots matching the current group filter, search box and sort. */
+function installLibraryScopeFilter(root, onChange) {
+    const bar = $('<div class="ocs-library-scopes" role="group" aria-label="按快照范围筛选"></div>');
+    const tags = $('<div class="ocs-library-scope-tags"></div>');
+    const selected = new Set();
+    const exact = $('<button type="button" class="ocs-library-exact" role="switch" aria-checked="false" title="只显示范围与所选标签完全相同的快照"><i class="ocs-toggle-icon" aria-hidden="true"></i>仅所选</button>');
+    const state = { selected, exact: false };
+    root.data('ocsScopeFilter', state);
+
+    function sync() {
+        if (!selected.size) state.exact = false;
+        tags.children().each((_, button) => {
+            const key = button.value;
+            const active = key ? selected.has(key) : !selected.size;
+            button.setAttribute('aria-pressed', String(active));
+        });
+        exact.prop('disabled', !selected.size).attr('aria-checked', String(state.exact));
+        exact.children('i').toggleClass('is-on', state.exact);
+    }
+
+    for (const [key, label] of [['', '全部'], ...SNAPSHOT_SCOPE_TAGS]) {
+        if (VERSION_SCOPES.has(key) && !feature('version')) continue;
+        const chip = $('<button type="button"></button>').val(key).text(label);
+        chip.on('click', () => {
+            if (!key) selected.clear();
+            else if (selected.has(key)) selected.delete(key);
+            else selected.add(key);
+            sync();
+            onChange();
+        });
+        tags.append(chip);
+    }
+    exact.on('click', () => {
+        state.exact = !state.exact;
+        sync();
+        onChange();
+    });
+    sync();
+    root.find('.ocs-library-controls').after(bar.append(tags, exact));
+}
+
+function matchesLibraryScopes(scopes, { selected, exact }) {
+    if (!selected.size) return true;
+    for (const key of selected) {
+        if (scopes?.[key] !== true) return false;
+    }
+    return !exact || heldScopes(scopes).length === selected.size;
+}
+
+/** Pagination and bulk actions share the same filtered list. */
 function visibleSnapshots(root) {
     const filter = String(root.find('.ocs-library-filter').val() ?? '__all__');
+    const scopeFilter = root.data('ocsScopeFilter');
     const query = String(root.find('.ocs-library-search').val() ?? '').trim().toLocaleLowerCase();
     const activeSnapshotId = currentAppliedSnapshotId();
     const compare = SNAPSHOT_SORTS[librarySort()].compare;
     return [...settings().snapshots]
         .filter(snapshot => filter === '__all__' || (snapshot.group ?? '') === filter)
+        .filter(snapshot => matchesLibraryScopes(snapshot.scopes, scopeFilter))
         .filter(snapshot => !query || `${snapshot.name ?? ''} ${snapshot.group ?? ''}`.toLocaleLowerCase().includes(query))
         .sort((a, b) => {
             // The snapshot in use stays on top whatever the order: with the list
@@ -7135,7 +7811,8 @@ function visibleSnapshots(root) {
 
 /** One snapshot, collapsed to its summary until opened. */
 function renderSnapshotCard(root, snapshot) {
-    const isBound = binding().snapshotId === snapshot.id;
+    const chatBinding = binding();
+    const isBound = chatBinding.snapshotId === snapshot.id && !skipInheritedBinding(chatBinding);
     const characterBindings = snapshotCharacterBindings(snapshot.id);
     const greetingBindings = snapshotGreetingBindings(snapshot.id);
     const currentCharacterDefault = currentCharacterBinding()?.snapshotId === snapshot.id;
@@ -7158,6 +7835,7 @@ function renderSnapshotCard(root, snapshot) {
         });
         summary.append(tick);
     }
+    if (feature('snapshot.favoriteShortcuts') && !snapshotBulkMode) summary.append(snapshotFavoriteButton(snapshot));
     summary.append($('<span class="ocs-card-title"></span>').text(snapshot.name));
     if (snapshot.group) summary.append($('<span class="ocs-card-group"></span>').text(snapshot.group));
     summary.append($('<time></time>').text(new Date(snapshot.updatedAt).toLocaleString()));
@@ -7169,7 +7847,10 @@ function renderSnapshotCard(root, snapshot) {
     const boundChats = snapshotChatBindings(snapshot.id);
     if (boundChats.length) {
         const currentChat = currentChatReference();
-        const labels = boundChats.map(chat => `${chat.name}${isBound && binding().enabled === false && chat.id === currentChat?.id ? '（已停用）' : ''}`);
+        const labels = boundChats.map(chat => {
+            const here = chat.id === currentChat?.id && (!chat.owner || chat.owner === currentChat?.owner);
+            return `${chat.name}${here && isBound && chatBinding.enabled === false ? '（已停用）' : ''}`;
+        });
         body.append($('<p class="ocs-bound-chats"></p>').text(`已绑定：${labels.join('、')}`));
     }
     if (characterBindings.length) {
@@ -7268,12 +7949,14 @@ function renderSnapshotList(root) {
     updateSnapshotBulkControls(root);
 
     if (!snapshots.length) {
+        snapshotPage = 1;
         pager.empty();
-        const query = String(root.find('.ocs-library-search').val() ?? '').trim();
-        return list.append(`<div class="ocs-empty">${query ? '没有匹配的快照。' : '这个分组还没有快照。'}</div>`);
+        const message = settings().snapshots.length ? '没有匹配的快照。' : '还没有快照。';
+        return list.append($('<div class="ocs-empty"></div>').text(message));
     }
 
     const perPage = Number(accountStorage.getItem(SNAPSHOT_PAGE_KEY)) || 10;
+    snapshotPage = Math.min(snapshotPage, Math.ceil(snapshots.length / perPage));
     pager.pagination({
         dataSource: snapshots,
         pageSize: perPage,
@@ -7319,7 +8002,7 @@ function setSnapshotMobilePage(root, page) {
     });
 }
 
-async function openSnapshotPopup() {
+async function openSnapshotPopup({ library = false } = {}) {
     await pruneMissingCharacterChatBindings();
     if (pruneSnapshotGroups()) saveSettingsDebounced();
     const root = $(
@@ -7462,15 +8145,27 @@ async function openSnapshotPopup() {
         root.find('.ocs-regex-scope').toggleClass('is-enabled', event.currentTarget.checked);
     });
     root.find('.ocs-scope-grid input[type="checkbox"]').on('change', rememberCaptureScopeSelection);
-    root.find('.ocs-library-filter').on('change', () => renderSnapshotList(root));
-    root.find('.ocs-library-search').on('input', () => renderSnapshotList(root));
+    const filterLibrary = () => {
+        snapshotPage = 1;
+        renderSnapshotList(root);
+    };
+    installLibraryScopeFilter(root, filterLibrary);
+    root.find('.ocs-library-filter').on('change', filterLibrary);
+    root.find('.ocs-library-search').on('input', filterLibrary);
     root.find('.ocs-mobile-page-tab').on('click', event => {
         event.preventDefault();
         setSnapshotMobilePage(root, String($(event.currentTarget).data('ocsPage')));
     });
     applyCaptureScopeSelection();
+    if (library) {
+        snapshotBulkMode = false;
+        snapshotSelection.clear();
+        setSnapshotMobilePage(root, 'library');
+    }
     renderGroups(root); renderSnapshotList(root);
     await showOcsPopup(root);
+    refreshSnapshotShortcuts();
+    refreshQuickTags();
 }
 
 async function showOcsPopup(root) {
@@ -7500,9 +8195,7 @@ function registerQrAssistantShortcut() {
 
 function renderQrShortcut() {
     const existing = document.getElementById('one_click_snapshot_qr');
-    // The quick-reply button is the only way into the library, so the master
-    // switch takes it away with the rest of the feature. Handled here rather
-    // than at install time so the switch applies without a reload.
+    // Remove the quick-reply entry as soon as the master switch turns off.
     if (!feature('snapshot')) {
         existing?.remove();
         return;
@@ -7578,7 +8271,7 @@ function currentGreetingSnapshot() {
 }
 
 async function applyCurrentGreetingSnapshot({ showToast = true } = {}) {
-    if (applying) return false;
+    if (applying || chatVisit.intermediate) return false;
     // Explicit chat bindings (even disabled ones) are intentionally stronger
     // than any greeting. They are the user's direct choice for this chat.
     if (chat_metadata?.[METADATA_KEY]?.snapshotId) return false;
@@ -7611,9 +8304,10 @@ async function applyCurrentGreetingSnapshot({ showToast = true } = {}) {
 }
 
 async function applyGreetingSnapshotBeforeGeneration(type, _params, isDryRun) {
-    if (isDryRun || applying || ['quiet', 'impersonate', 'continue', 'append', 'appendFinal'].includes(type)) return;
+    if (isDryRun || applying || chat_metadata?.[METADATA_KEY]?.snapshotId || ['quiet', 'impersonate', 'continue', 'append', 'appendFinal'].includes(type)) return;
+    const visit = chatVisit;
     const chatId = String(getCurrentChatId() ?? '');
-    if (await applyCurrentGreetingSnapshot()) return;
+    if (await applyCurrentGreetingSnapshot() || visit !== chatVisit) return;
     // The chat initially opened on a bound greeting, but the user then chose
     // an unbound alternate before sending their first message. In that case,
     // fall back to the role default exactly once.
@@ -7625,8 +8319,9 @@ async function applyGreetingSnapshotBeforeGeneration(type, _params, isDryRun) {
 
 async function applyGreetingSnapshotAfterSwipe(messageId) {
     if (Number(messageId) !== 0 || chat_metadata?.[METADATA_KEY]?.snapshotId) return;
+    const visit = chatVisit;
     const chatId = String(getCurrentChatId() ?? '');
-    if (await applyCurrentGreetingSnapshot()) return;
+    if (await applyCurrentGreetingSnapshot() || visit !== chatVisit) return;
     // Do not allow the prior greeting's pending snapshot to be promoted after
     // the user chooses an unbound alternate greeting instead.
     if (greetingSnapshotPending?.chatId === chatId) greetingSnapshotPending = null;
@@ -7638,6 +8333,10 @@ async function applyGreetingSnapshotAfterSwipe(messageId) {
 
 async function promoteGreetingSnapshotAfterReply(messageId, type) {
     if (type !== 'normal' || !greetingSnapshotPending) return;
+    if (chat_metadata?.[METADATA_KEY]?.snapshotId) {
+        greetingSnapshotPending = null;
+        return;
+    }
     const pending = greetingSnapshotPending;
     const chatId = String(getCurrentChatId() ?? '');
     if (pending.chatId !== chatId || Number(messageId) < 1) {
@@ -7677,22 +8376,68 @@ async function applyCurrentCharacterDefault() {
     await applySnapshot(snapshot, { skipMismatchPrompt: true, excludeChatWorldbook: true, persistCharacter: false });
 }
 
-async function onChatChanged() {
-    await new Promise(resolve => setTimeout(resolve, 0));
-    // This must run before a chat-, greeting-, or character-bound snapshot
-    // can apply a different character version.
-    cacheOpeningGreetingMap();
+// Welcome screen opens the character's last chat before the clicked chat.
+// Capture the destination before its click handler starts that first load.
+function trackRecentChat(event) {
+    const row = event.target.closest?.('.recentChat[data-file]');
+    if (!row || event.target.closest('.renameChat, .deleteChat, .pinChat')) return;
+    const { file, avatar, group } = row.dataset;
+    if (!file || (!avatar && !group)) return;
+    recentChatTarget = {
+        owner: group ? `group:${group}` : `character:${avatar}`,
+        file,
+        expires: Date.now() + 30000,
+    };
+}
+
+async function onChatChanged(eventId) {
     const chatId = String(getCurrentChatId() ?? '');
-    if (chatId !== lastChatChangeId) {
-        lastChatChangeId = chatId;
-        lastChatBindingApplication = null;
+    if (eventId != null && String(eventId) !== chatId) return;
+    const key = currentChatKey();
+    if (chatVisit.key !== key) {
+        chatVisit = { key };
+        greetingSnapshotPending = null;
+        greetingDeferredCharacterDefaultChatId = null;
     }
-    if (greetingSnapshotPending?.chatId !== chatId) greetingSnapshotPending = null;
+    if (!key) return;
+    if (recentChatTarget) {
+        const target = recentChatTarget;
+        recentChatTarget = null;
+        if (target.expires > Date.now() && target.owner === chatOwner() && target.file !== chatId) {
+            chatVisit.intermediate = true;
+            return;
+        }
+    }
+    const visit = chatVisit;
+    if (visit.intermediate || applying === visit) return;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await applyChatVisit(visit);
+}
+
+async function applyChatVisit(visit) {
+    if (visit !== chatVisit || visit.key !== currentChatKey() || !feature('snapshot')) return;
+    // Never wait inside a reload triggered by our own regex changes.
+    // If the previous chat is still applying, only the newest visit can resume.
+    if (applying) {
+        if (applying !== visit) visit.queued = true;
+        return;
+    }
+    const chatId = String(getCurrentChatId() ?? '');
     // A chat-specific binding always wins. A disabled specific binding is an
     // explicit opt-out and therefore does not fall back to the character one.
     const value = chat_metadata?.[METADATA_KEY];
     if (value?.snapshotId) {
-        if (value.enabled !== true || applying) return;
+        if (skipInheritedBinding(value)) {
+            // Older versions indexed inherited bindings as explicit ones.
+            const previous = settings().snapshotBindings[value.snapshotId]?.find(chat =>
+                chat.id === chatId && (!chat.owner || chat.owner === chatOwner()));
+            if (previous && !previous.inherited) {
+                previous.inherited = true;
+                saveSettingsDebounced();
+            }
+            return;
+        }
+        if (value.enabled === false) return;
         const snapshot = getSnapshot(value.snapshotId);
         if (!snapshot) {
             delete value.snapshotId;
@@ -7700,37 +8445,38 @@ async function onChatChanged() {
             saveMetadataDebounced();
             return;
         }
-        const applicationKey = `${chatId}\u0000${snapshot.id}`;
-        if (lastChatBindingApplication === applicationKey) return;
+        if (visit.appliedId === snapshot.id) return;
         if (value.compatibleOnly) {
             if (!snapshotCanBindToCurrentCharacter(snapshot, { notify: true })) return;
         } else if (!snapshotCanBindCurrentChat(snapshot, { notify: true })) return;
-        lastChatBindingApplication = applicationKey;
+        visit.appliedId = snapshot.id;
         // Populate the human-readable binding list for bindings created
         // before this version as soon as their chat is visited.
         rememberCurrentChatBinding(snapshot.id);
         saveSettingsDebounced();
         const applied = await applySnapshot(snapshot, { skipMismatchPrompt: true, persistCharacter: false, allowThemeOverride: true });
         if (!applied) {
-            if (lastChatBindingApplication === applicationKey) lastChatBindingApplication = null;
+            visit.appliedId = null;
             return;
         }
         // Theme Manager applies its character binding shortly after a role is
         // selected. A chat binding is more specific, so re-assert its theme
         // after that deferred role-level application has finished.
         if (snapshot.scopes?.theme) {
-            const boundChatId = chatId;
+            const stillBound = () => {
+                if (visit !== chatVisit || visit.key !== currentChatKey() || !feature('snapshot')) return false;
+                const current = chat_metadata?.[METADATA_KEY];
+                return current?.snapshotId === snapshot.id && current.enabled !== false
+                    && !skipInheritedBinding(current) && lastAppliedHere() === snapshot.id;
+            };
             setTimeout(() => {
-                if (String(getCurrentChatId() ?? '') !== boundChatId) return;
-                const currentBinding = chat_metadata?.[METADATA_KEY];
-                if (currentBinding?.snapshotId !== snapshot.id || currentBinding.enabled !== true) return;
-                applyTheme(snapshot.payload?.theme);
+                if (stillBound()) void applyTheme(snapshot.payload?.theme, stillBound);
             }, 80);
         }
         return;
     }
 
-    if (applying) return;
+    cacheOpeningGreetingMap();
     // A selected opening greeting is more specific than the role default.
     // Apply it as soon as the fresh chat opens; its first real reply will
     // later promote this temporary choice to a chat-specific binding.
@@ -7743,9 +8489,25 @@ async function onChatChanged() {
     await applyCurrentCharacterDefault();
 }
 
+let refreshQuickTags;
+
 $(async () => {
     settings();
     initFeatures(settings);
+    refreshQuickTags = installQuickTagsBridge({
+        setAvailable: setQuickTagsAvailable,
+        favorites: () => feature('snapshot.quickTags') ? shortcutChoices('favorites') : [],
+        lastApplied: lastAppliedHere,
+        apply: async id => {
+            const snapshot = getSnapshot(id);
+            if (!feature('snapshot.quickTags') || !snapshot?.favoriteAt || applying) return false;
+            if (!hasSnapshotScope(snapshot.scopes ?? {})) {
+                toastr.info('这份快照还没有记录范围。', '一键快照');
+                return false;
+            }
+            return applySnapshot(snapshot);
+        },
+    });
     onFeatureChange(applyFeatureState);
     installFeatureSettings();
     setTimeout(installFeatureSettings, 1000);
@@ -7765,6 +8527,12 @@ $(async () => {
     installVersionMenu();
     installVersionAutoSync();
     installQrShortcut();
+    eventSource.on(event_types.CHAT_CHANGED, refreshQuickTags);
+    for (const event of [event_types.APP_READY, event_types.CHAT_CHANGED, event_types.PERSONA_CHANGED, event_types.MAIN_API_CHANGED]) {
+        eventSource.on(event, refreshSnapshotShortcuts);
+    }
+    const regexContainer = document.getElementById('regex_container');
+    if (regexContainer) new MutationObserver(refreshSnapshotShortcuts).observe(regexContainer, { childList: true });
     installGreetingCatalogIntegration();
     installSwipePickerGreetingNames();
     // A personal branch. Its group handling assumes an environment only one
@@ -7791,6 +8559,7 @@ $(async () => {
     eventSource.on(event_types.PERSONA_CHANGED, () => setTimeout(refreshNameMirrorLocks, 0));
     setTimeout(refreshNameMirrorLocks, 0);
     eventSource.on(event_types.SETTINGS_UPDATED, refreshConnectionStatusDisplay);
+    document.addEventListener('click', whenSnapshot(trackRecentChat), true);
     eventSource.on(event_types.CHAT_CHANGED, whenSnapshot(onChatChanged));
     eventSource.on(event_types.CHAT_RENAMED, whenSnapshot(updateChatBindingAfterRename));
     eventSource.on(event_types.GENERATION_STARTED, whenSnapshot(applyGreetingSnapshotBeforeGeneration));
