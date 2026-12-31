@@ -23,7 +23,7 @@ import { extension_settings, saveMetadataDebounced } from '../../../extensions.j
 import { selected_group } from '../../../group-chats.js';
 import { accountStorage } from '../../../util/AccountStorage.js';
 import { getWorldInfoSettings, loadWorldInfo, onWorldInfoChange, saveWorldInfo, setWIOriginalDataValue, world_names } from '../../../world-info.js';
-import { PAGINATION_TEMPLATE, getCharaFilename, getSortableDelay, localizePagination, paginationDropdownChangeHandler, renderPaginationDropdown } from '../../../utils.js';
+import { PAGINATION_TEMPLATE, equalsIgnoreCaseAndAccents, getCharaFilename, getSortableDelay, localizePagination, paginationDropdownChangeHandler, renderPaginationDropdown } from '../../../utils.js';
 import { getPresetManager } from '../../../preset-manager.js';
 import { power_user } from '../../../power-user.js';
 import { getChatCompletionModel, selected_proxy, settingsToUpdate } from '../../../openai.js';
@@ -1327,7 +1327,14 @@ function profileState(id) {
     return { connectionProfile: { id, name: profile?.name ?? '' } };
 }
 
-function validateProfilePair(api, preset) {
+function profileRegexPreset(profile) {
+    const value = String(profile?.['regex-preset'] ?? '').trim();
+    if (!value || profile.exclude?.includes('regex-preset')) return null;
+    return extension_settings.regex_presets?.find(item =>
+        equalsIgnoreCaseAndAccents(item.id, value) || equalsIgnoreCaseAndAccents(item.name, value));
+}
+
+function validateProfilePair(api, preset, regex) {
     const reference = api?.connectionProfile;
     if (!reference) return true;
     const profile = resolveConnectionProfile(reference);
@@ -1339,6 +1346,22 @@ function validateProfilePair(api, preset) {
     if (preset && profile.preset && (preset.api !== 'openai' || profile.preset !== preset.presetName)) {
         toastr.warning(`连接配置「${profile.name}」使用预设「${profile.preset}」，与快照预设「${preset.presetName || '未选择'}」冲突。`, '一键快照');
         return false;
+    }
+    const linked = regex?.sources && profileRegexPreset(profile);
+    if (!linked) return true;
+    const context = regex.context ?? {};
+    for (const [key, title] of Object.entries(REGEX_SOURCE_LABELS)) {
+        const scripts = regex.sources[key]?.scripts;
+        if (!scripts?.length || !Array.isArray(linked[key])) continue;
+        if (key === 'scoped' && (!context.characterAvatar || context.characterAvatar !== currentCharacter()?.avatar)) continue;
+        if (key === 'preset' && (context.presetApi !== 'openai' || context.presetName !== (profile.preset || getCurrentPresetName()))) continue;
+        // An empty native list disables every script. A missing list leaves the scope untouched.
+        const enabled = new Set(linked[key].map(item => item.id));
+        const conflict = scripts.find(script => enabled.has(script.id) !== !!script.enabled);
+        if (conflict) {
+            toastr.warning(`连接配置「${profile.name}」的正则预设「${linked.name}」与快照冲突。${title}「${conflict.label || conflict.id}」在正则预设中${conflict.enabled ? '关闭' : '开启'}，在快照中${conflict.enabled ? '开启' : '关闭'}。`, '一键快照');
+            return false;
+        }
     }
     return true;
 }
@@ -1547,6 +1570,8 @@ function apiStateLines(state) {
         const profile = resolveConnectionProfile(state.connectionProfile);
         lines.push(`连接配置：${profile?.name || state.connectionProfile.name}`);
         if (profile?.preset) lines.push(`关联预设：${profile.preset}`);
+        const linked = profileRegexPreset(profile);
+        if (linked) lines.push(`关联正则预设：${linked.name}`);
         return lines;
     }
     if (state.chatCompletion?.values?.chat_completion_source) lines.push(`聊天补全来源：${state.chatCompletion.values.chat_completion_source}`);
@@ -2283,7 +2308,9 @@ async function buildSnapshot(name, scopes, previous = null, profileId = undefine
     const preset = scopes.preset ? capturePreset() : null;
     const finalApi = scopes.api ? api : previous?.payload?.api;
     const finalPreset = scopes.preset ? preset : previous?.payload?.preset;
-    if ((scopes.api || scopes.preset) && !validateProfilePair(finalApi, finalPreset)) return null;
+    const regex = scopes.regex ? captureRegex(scopes.regexSources) : null;
+    const finalRegex = scopes.regex ? regex : previous?.payload?.regex;
+    if ((scopes.api || scopes.preset || scopes.regex) && !validateProfilePair(finalApi, finalPreset, finalRegex)) return null;
     if (api?.connectionProfile && heldScopes(scopes).length === 1
         && !heldScopes(previous?.scopes).some(key => key !== 'api')
         && previous?.payload?.api?.connectionProfile?.id !== id && !await confirmProfileOnly()) return null;
@@ -2311,7 +2338,7 @@ async function buildSnapshot(name, scopes, previous = null, profileId = undefine
             worldInfo: scopes.worldInfo ? await captureWorldInfo(scopes.worldSources) : null,
             preset,
             api,
-            regex: scopes.regex ? captureRegex(scopes.regexSources) : null,
+            regex,
         },
     };
     return snapshot;
@@ -2841,7 +2868,7 @@ function snapshotCanBindCurrentChat(snapshot, { notify = false, allowUserChange 
 async function applySnapshot(snapshot, { silent = false, skipMismatchPrompt = false, excludeChatWorldbook = false, persistCharacter = true, allowThemeOverride = false } = {}) {
     if (!snapshot || applying) return false;
     const useProfile = snapshot.scopes?.api && snapshot.payload?.api?.connectionProfile;
-    if (useProfile && !validateProfilePair(snapshot.payload.api, snapshot.scopes.preset ? snapshot.payload.preset : null)) return false;
+    if (useProfile && !validateProfilePair(snapshot.payload.api, snapshot.scopes.preset ? snapshot.payload.preset : null, snapshot.scopes.regex ? snapshot.payload.regex : null)) return false;
     const visit = chatVisit;
     const key = currentChatKey();
     const isCurrent = () => visit === chatVisit && key === currentChatKey() && feature('snapshot');
@@ -6839,7 +6866,7 @@ async function showSnapshotContents(original, onChange = () => {}) {
         toggle.on('click', async () => {
             if (editing) {
                 if (snapshot.scopes.api && payload.api?.pendingApi) return toastr.info('请选择 API 记录方式。', '一键快照');
-                if (snapshot.scopes.api && !validateProfilePair(payload.api, snapshot.scopes.preset ? payload.preset : null)) return;
+                if (snapshot.scopes.api && !validateProfilePair(payload.api, snapshot.scopes.preset ? payload.preset : null, snapshot.scopes.regex ? payload.regex : null)) return;
                 if (snapshot.scopes.api && payload.api?.connectionProfile && heldScopes(snapshot.scopes).length === 1
                     && !await confirmProfileOnly()) return;
                 return leave(true);
