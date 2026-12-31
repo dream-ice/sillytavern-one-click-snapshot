@@ -79,6 +79,258 @@
 /* In QR's non-combined mode this is a third-party atom, never a full QR set. */
 #qr--bar > #one_click_snapshot_qr { flex: 0 0 auto; width: auto; min-width: max-content; }
 
+/* Single-scope shortcuts share their toolbar's native button metrics. */
+.menu_button.ocs-snapshot-shortcut { flex: 0 0 auto; }
+.menu_button.ocs-snapshot-shortcut[aria-expanded="true"] { background-color: var(--white30a); }
+#main-API-selector-block:has(> #ocs-switch-api) { display: flex; align-items: center; gap: 5px; }
+#main-API-selector-block:has(> #ocs-switch-api) > #main_api { min-width: 0; flex: 1; }
+#respective-presets-block .flex-container:has(> .flex-container > #ocs-switch-preset) > select,
+#regex_presets_block:has(#ocs-switch-regex) #regex_presets,
+#themes:has(~ #ocs-switch-theme) { min-width: 0; }
+.ocs-snapshot-menu.list-group {
+    z-index: 30000;
+    width: max-content;
+    min-width: min(13.5em, calc(100vw - 24px));
+    max-width: min(20em, calc(100vw - 24px));
+    max-height: min(24em, 46dvh);
+    box-sizing: border-box;
+    padding: 4px;
+    gap: 4px;
+    color: var(--SmartThemeBodyColor, inherit);
+    font-size: var(--mainFontSize);
+}
+.ocs-snapshot-menu.is-saving.list-group {
+    width: min(15.5em, calc(100vw - 24px));
+    max-height: min(26em, 68dvh);
+}
+.ocs-snapshot-menu :is(button, input, select):focus {
+    outline: none;
+    box-shadow: none;
+    -webkit-tap-highlight-color: transparent;
+}
+.ocs-snapshot-menu > input.text_pole { margin: 0; width: 100%; min-width: 0; box-sizing: border-box; }
+.ocs-snapshot-options { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.ocs-snapshot-options > small { padding: 8px; opacity: .7; }
+.ocs-snapshot-options > p { margin: 0; padding: 10px; font-size: .84em; text-align: center; opacity: .72; }
+.ocs-snapshot-row {
+    display: flex;
+    align-items: center;
+    gap: 1px;
+}
+.ocs-snapshot-menu .list-group-item {
+    width: 100%;
+    box-sizing: border-box;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    padding: 7px 9px;
+    min-height: 2.25em;
+    text-align: left;
+    align-items: center;
+    opacity: 1;
+    font: inherit;
+}
+.ocs-snapshot-row > .ocs-snapshot-apply.list-group-item {
+    flex: 1;
+    min-width: 0;
+    width: auto;
+}
+.ocs-snapshot-row-action {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 26px;
+    min-height: 2.25em;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: inherit;
+    font-size: .8em;
+    cursor: pointer;
+    opacity: .46;
+    transition: opacity .14s, background-color .14s, color .14s;
+}
+.ocs-snapshot-refresh:is(:hover, :focus-visible) {
+    opacity: 1;
+    background-color: var(--white20a, #ffffff24);
+    color: var(--SmartThemeQuoteColor, #9cc);
+}
+.ocs-snapshot-delete:is(:hover, :focus-visible) {
+    opacity: 1;
+    background-color: color-mix(in srgb, #c66 22%, transparent);
+    color: #f2b3b3;
+}
+.ocs-snapshot-refresh[aria-busy="true"] {
+    opacity: .8;
+    cursor: wait;
+}
+.ocs-snapshot-menu [hidden] { display: none !important; }
+.ocs-snapshot-menu .list-group-item:is(:hover, :focus-visible) { background-color: var(--white20a, #ffffff24); }
+.ocs-snapshot-menu .list-group-item span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ocs-snapshot-menu .list-group-item small { max-width: 40%; overflow-wrap: anywhere; opacity: .65; }
+.ocs-snapshot-menu .list-group-item i { font-size: .8em; color: var(--SmartThemeQuoteColor); }
+.ocs-snapshot-menu > header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1em;
+    padding: 0 5px 2px 9px;
+    border-bottom: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+    font-size: .85em;
+}
+.ocs-snapshot-menu.is-saving > header {
+    padding: 0 9px 2px 5px;
+}
+.ocs-snapshot-menu > header button, .ocs-favorite-star {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    flex: none;
+    border: 0;
+    margin: 0;
+    padding: 0 4px;
+    min-height: 32px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    opacity: .72;
+}
+.ocs-snapshot-menu > header button:hover, .ocs-favorite-star:is(:hover, [aria-pressed="true"]) { color: var(--SmartThemeQuoteColor, #9cc); opacity: 1; }
+.ocs-quick-save-form {
+    display: grid;
+    gap: 6px;
+    min-height: 0;
+    padding: 5px 5px 4px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    font-size: .86em;
+}
+.ocs-quick-save-field {
+    display: grid !important;
+    grid-template-columns: 28px minmax(0, 1fr);
+    align-items: center !important;
+    justify-content: initial !important;
+    gap: 6px;
+    margin: 0 !important;
+}
+.ocs-quick-save-field > span,
+.ocs-quick-save-sources-label {
+    opacity: .72;
+    white-space: nowrap;
+}
+.ocs-quick-save-form :is(input.text_pole, select.text_pole) {
+    width: 100%;
+    min-width: 0;
+    height: 30px;
+    min-height: 30px;
+    margin: 0 !important;
+    padding: 3px 8px !important;
+    box-sizing: border-box;
+    font: inherit !important;
+    line-height: 1.25 !important;
+}
+.ocs-quick-save-form select.text_pole {
+    padding-right: 22px !important;
+}
+.ocs-quick-save-form input.ocs-quick-save-new-group {
+    width: calc(100% - 34px);
+    margin-left: 34px !important;
+}
+.ocs-quick-save-sources {
+    display: grid;
+    gap: 3px;
+    padding-top: 5px;
+    border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+}
+.ocs-quick-save-source-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1px 8px;
+}
+.ocs-quick-save-source-grid .checkbox_label.ocs-scope {
+    min-height: 24px;
+    gap: 5px !important;
+    font-size: .95em;
+}
+.ocs-quick-save-actions {
+    display: flex;
+    justify-content: flex-end;
+    padding-top: 1px;
+}
+.ocs-quick-save-submit.ocs-button {
+    min-height: 28px;
+    padding: 3px 14px;
+    font-size: .95em;
+}
+#ocs-favorite-ball {
+    position: fixed;
+    z-index: 1990;
+    display: grid;
+    place-items: center;
+    box-sizing: border-box;
+    width: var(--ocs-ball-size, 42px);
+    height: var(--ocs-ball-size, 42px);
+    padding: 0;
+    margin: 0;
+    border: 1px solid color-mix(in srgb, var(--SmartThemeBodyColor, #fff) 28%, transparent);
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--SmartThemeBlurTintColor, #222) 86%, var(--SmartThemeQuoteColor, #9cc));
+    backdrop-filter: blur(10px);
+    box-shadow: 0 2px 9px #0004, inset 0 1px 0 #ffffff1f;
+    color: var(--SmartThemeBodyColor, #eee);
+    font-size: calc(var(--ocs-ball-size, 42px) * .43);
+    opacity: .8;
+    cursor: pointer;
+    touch-action: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+    transition: opacity .16s, border-color .16s, color .16s;
+}
+#ocs-favorite-ball i { pointer-events: none; }
+#ocs-favorite-ball:is(:hover, :focus-visible, [aria-expanded="true"], .is-dragging) {
+    opacity: 1;
+    color: var(--SmartThemeQuoteColor, #9cc);
+    border-color: currentColor;
+}
+#ocs-favorite-ball.is-dragging { cursor: grabbing; }
+#preset-tagger-quick-menu > :is(.ocs-quick-tags-away, .ocs-quick-tags-list[hidden]) { display: none !important; }
+#preset-tagger-quick-menu .ocs-quick-tags-list button {
+    display: flex;
+    align-items: center;
+    width: 100%;
+    gap: 8px;
+    min-height: var(--q-row-h, 40px);
+    padding: 6px 8px;
+    margin: 0;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: var(--q-fs-item, 14px);
+    cursor: pointer;
+    text-align: left;
+}
+#preset-tagger-quick-menu .ocs-quick-tags-list button:is(:hover, :focus-visible, :active) { background: var(--q-hover, #8882); }
+#preset-tagger-quick-menu .ocs-quick-tags-list button[aria-busy="true"] { opacity: .6; cursor: wait; }
+#preset-tagger-quick-menu .ocs-quick-tags-list span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#preset-tagger-quick-menu .ocs-quick-tags-list small { max-width: 35%; overflow-wrap: anywhere; font-size: var(--q-fs-meta, 11px); opacity: .65; }
+#preset-tagger-quick-menu .ocs-quick-tags-list i { flex: none; font-size: var(--q-fs-title, 13px); }
+.ocs-favorite-star { width: 30px; margin: -5px -5px -5px -6px; font-size: .88em; }
+.ocs-snapshot-card > summary:has(.ocs-favorite-star) .ocs-card-group { max-width: 22%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 600px) {
+    .ocs-snapshot-menu.is-saving.list-group { width: min(14.5em, calc(100vw - 24px)); }
+}
+@media (pointer: coarse) {
+    .ocs-snapshot-menu .list-group-item { min-height: 42px; }
+    .ocs-snapshot-row-action { width: 32px; min-height: 42px; opacity: .68; }
+}
+
 .ocs-popup h3,
 .ocs-version-popup h3,
 .ocs-contents-popup h3 { margin: 3px 0 0; font-size: 1.22em; line-height: 1.2; }
@@ -92,6 +344,9 @@
 .ocs-field-label { display: grid !important; grid-template-columns: 40px minmax(0, 1fr); align-items: center !important; justify-content: initial !important; gap: 8px; margin: 0 !important; font-size: .88em; }
 .ocs-field-label :is(input, select) { width: 100%; min-width: 0; }
 .ocs-scope-grid { display: grid; gap: 3px; padding: 3px 0; }
+.ocs-api-capture { min-width: 0; }
+select.ocs-api-source.text_pole { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; margin: 3px 0 6px; font: inherit; font-size: .9em; }
+.ocs-api-capture select.ocs-api-source[hidden] { display: none !important; }
 
 /* Do not style the checkbox itself: SillyTavern already supplies the normal checkbox. */
 .checkbox_label.ocs-scope { display: flex !important; align-items: center !important; justify-content: flex-start !important; gap: 7px !important; min-height: 28px; margin: 0 !important; padding: 2px 1px; cursor: pointer; font-size: .9em; }
@@ -120,8 +375,6 @@
 /* The capture box carries 13px of padding and a border; match it here so the
    two column headings share a baseline instead of sitting 13px apart. */
 .ocs-library { display: flex; flex-direction: column; min-width: 0; gap: 12px; padding-top: 13px; }
-/* The heading stacks four rows — title, search, tools, pagination. Let the
-   gap space them instead of leaving them flush against each other. */
 .ocs-library-heading { display: flex; flex-direction: column; gap: 8px; margin: 0; }
 .ocs-library-heading h4 { margin: 0; }
 .ocs-library-controls { display: flex; flex-wrap: wrap; align-items: center; width: 100%; min-width: 0; gap: 7px; }
@@ -131,6 +384,48 @@
 /* Same reason as the version filter: outrank a theme's own `.text_pole`. */
 .ocs-popup input.ocs-library-search { flex: 1 1 140px; width: auto; min-width: 0; text-align: left; }
 .ocs-popup select.ocs-library-filter { flex: 0 1 clamp(104px, 14vw, 140px); width: clamp(104px, 14vw, 140px); min-width: 0; }
+.ocs-library-scopes { display: flex; align-items: center; gap: 8px; min-width: 0; container-type: inline-size; }
+.ocs-library-scope-tags { display: flex; flex: 1; flex-wrap: wrap; gap: 5px; min-width: 0; }
+.ocs-library-scopes button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    min-height: 28px;
+    margin: 0;
+    padding: 4px 9px;
+    border: 1px solid color-mix(in srgb, var(--SmartThemeBorderColor, #777) 70%, transparent);
+    border-radius: 999px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: .8em;
+    line-height: 1.2;
+    white-space: nowrap;
+    cursor: pointer;
+    opacity: .8;
+}
+.ocs-library-scope-tags button:hover { border-color: var(--SmartThemeQuoteColor, #9cc); opacity: 1; }
+.ocs-library-scope-tags button[aria-pressed="true"] {
+    border-color: color-mix(in srgb, var(--SmartThemeQuoteColor, #9cc) 76%, transparent);
+    background: color-mix(in srgb, var(--SmartThemeQuoteColor, #9cc) 16%, transparent);
+    color: var(--SmartThemeQuoteColor, inherit);
+    opacity: 1;
+}
+.ocs-library-scopes .ocs-library-exact { flex: none; gap: 5px; padding-inline: 3px; border: 0; border-radius: 4px; }
+.ocs-library-exact[aria-checked="true"] { color: var(--SmartThemeQuoteColor, inherit); opacity: 1; }
+.ocs-library-exact:disabled { opacity: .48; cursor: default; }
+@container (max-width: 33em) {
+    .ocs-library-scope-tags { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .ocs-library-scope-tags:where(:has(> :nth-child(6):last-child)) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .ocs-library-scope-tags button { min-height: 30px; padding-inline: 2px; }
+}
+@container (max-width: 18em) {
+    .ocs-library-scopes .ocs-library-scope-tags { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@container (max-width: 14em) {
+    .ocs-library-scopes .ocs-library-scope-tags { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .ocs-popup select.ocs-library-sort,
 .ocs-version-popup select.ocs-library-sort { flex: 0 0 auto; width: auto; min-width: 0; min-height: 28px; }
 /* Sort sits with the pager: both are about how the list is laid out, and the
@@ -684,6 +979,9 @@ body.big-avatars #user_avatar_block :where(.avatar-container.ocs-persona-fav) .a
     .ocs-capture > h4,
     .ocs-library-heading h4 { display: none; }
     .ocs-library { padding-top: 0; }
+    .ocs-snapshot-card > summary:has(.ocs-favorite-star) { flex-wrap: wrap; gap: 4px 8px; }
+    .ocs-snapshot-card > summary:has(.ocs-favorite-star) .ocs-card-title { flex: 1 1 0; }
+    .ocs-snapshot-card > summary:has(.ocs-favorite-star) > time { order: 1; width: 100%; margin: 0; box-sizing: border-box; text-align: right; }
     /* Search on its own row, the two dropdowns sharing the next one. */
     .ocs-library-controls { display: grid; grid-template-columns: minmax(0, 1fr) minmax(96px, .78fr); width: 100%; gap: 5px; }
     /* Matched to the specificity of the desktop rules above (`.ocs-popup
@@ -794,8 +1092,15 @@ body.big-avatars #user_avatar_block :where(.avatar-container.ocs-persona-fav) .a
 .ocs-sub-head { display: flex; align-items: center; gap: 7px; font-size: .88em; }
 .ocs-sub-name { margin: 0 !important; cursor: pointer; }
 .ocs-sub-head input { margin: 0; }
+#ocs_feature_settings :is(.ocs-ball-size, .ocs-quick-tags-setting)[hidden] { display: none !important; }
+.ocs-ball-size { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 0 1 12em; margin-left: auto; }
+.ocs-ball-size input[type="range"] { flex: 1; min-width: 0; width: 100%; cursor: pointer; accent-color: var(--SmartThemeQuoteColor); }
+.ocs-ball-size output { font-variant-numeric: tabular-nums; font-size: .92em; white-space: nowrap; opacity: .75; }
+.ocs-sub-head:has(.ocs-ball-size) .ocs-label { flex: none; }
 .ocs-sub-nest { margin-left: 22px; padding-left: 10px; border-left: 1px solid var(--ocs-line); }
 .ocs-sub-nest.is-open { margin-top: 4px; }
+.ocs-shortcut-scopes { display: flex; align-items: center; flex-wrap: wrap; gap: 0 14px; }
+.ocs-shortcut-scopes .ocs-sub-head { gap: 5px; white-space: nowrap; }
 
 /* Scope picker used by single and batch snapshot updates. */
 .ocs-scope-picker { width: min(640px, 100%); text-align: left; }
