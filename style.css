@@ -344,6 +344,9 @@
 .ocs-field-label { display: grid !important; grid-template-columns: 40px minmax(0, 1fr); align-items: center !important; justify-content: initial !important; gap: 8px; margin: 0 !important; font-size: .88em; }
 .ocs-field-label :is(input, select) { width: 100%; min-width: 0; }
 .ocs-scope-grid { display: grid; gap: 3px; padding: 3px 0; }
+.ocs-api-capture { min-width: 0; }
+select.ocs-api-source.text_pole { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; margin: 3px 0 6px; font: inherit; font-size: .9em; }
+.ocs-api-capture select.ocs-api-source[hidden] { display: none !important; }
 
 /* Do not style the checkbox itself: SillyTavern already supplies the normal checkbox. */
 .checkbox_label.ocs-scope { display: flex !important; align-items: center !important; justify-content: flex-start !important; gap: 7px !important; min-height: 28px; margin: 0 !important; padding: 2px 1px; cursor: pointer; font-size: .9em; }
@@ -1129,6 +1132,8 @@ body.big-avatars #user_avatar_block :where(.avatar-container.ocs-persona-fav) .a
 .ocs-sub-head:has(.ocs-ball-size) .ocs-label { flex: none; }
 .ocs-sub-nest { margin-left: 22px; padding-left: 10px; border-left: 1px solid var(--ocs-line); }
 .ocs-sub-nest.is-open { margin-top: 4px; }
+.ocs-shortcut-scopes { display: flex; align-items: center; flex-wrap: wrap; gap: 0 14px; }
+.ocs-shortcut-scopes .ocs-sub-head { gap: 5px; white-space: nowrap; }
 
 /* Scope picker used by single and batch snapshot updates. */
 .ocs-scope-picker { width: min(640px, 100%); text-align: left; }

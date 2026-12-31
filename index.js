@@ -1295,6 +1295,88 @@ function customSecretLabel(reference) {
     return String(liveSecret?.label || reference.label || reference.id);
 }
 
+function resolveConnectionProfile(reference) {
+    if (!reference?.id) return null;
+    return extension_settings.connectionManager?.profiles?.find(item => item.id === reference.id && item.mode === 'cc');
+}
+
+function apiSourceSelect(current = null, directLabel = '当前 API 参数') {
+    const select = $('<select class="text_pole ocs-api-source" aria-label="API 记录方式"></select>');
+    select.append($('<option value=""></option>').text(directLabel));
+    const group = $('<optgroup label="连接配置"></optgroup>');
+    const profiles = extension_settings.connectionManager?.profiles ?? [];
+    for (const profile of profiles.filter(p => p.mode === 'cc').sort((a, b) => a.name.localeCompare(b.name))) {
+        group.append($('<option></option>').val(profile.id).text(profile.name));
+    }
+    if (current && !resolveConnectionProfile(current)) {
+        group.append($('<option disabled></option>').val(current.id).text(`${current.name} · 不可用`));
+    }
+    if (!group.children().length) group.append('<option disabled>暂无聊天补全连接配置</option>');
+    return select.append(group).val(current?.id ?? '');
+}
+
+async function chooseApiSource(current = null) {
+    const select = apiSourceSelect(current);
+    const picker = $('<div class="ocs-scope-source-picker"><h3>API 记录方式</h3></div>').append(select);
+    const result = await callGenericPopup(picker, POPUP_TYPE.CONFIRM, '', { okButton: '记录', cancelButton: '取消' });
+    return result === POPUP_RESULT.AFFIRMATIVE ? select.val() : null;
+}
+
+function profileState(id) {
+    const profile = resolveConnectionProfile({ id });
+    return { connectionProfile: { id, name: profile?.name ?? '' } };
+}
+
+function validateProfilePair(api, preset) {
+    const reference = api?.connectionProfile;
+    if (!reference) return true;
+    const profile = resolveConnectionProfile(reference);
+    const select = document.getElementById('connection_profiles');
+    if (!profile || !select || !Array.from(select.options).some(option => option.value === reference.id)) {
+        toastr.warning('连接配置不可用，请检查连接管理器或重新选择配置。', '一键快照');
+        return false;
+    }
+    if (preset && profile.preset && (preset.api !== 'openai' || profile.preset !== preset.presetName)) {
+        toastr.warning(`连接配置「${profile.name}」使用预设「${profile.preset}」，与快照预设「${preset.presetName || '未选择'}」冲突。`, '一键快照');
+        return false;
+    }
+    return true;
+}
+
+async function confirmProfileOnly() {
+    return await Popup.show.confirm('仅记录连接配置', '这份快照只会切换到所选连接配置，之后会跟随配置的修改。仍要保存吗？') === POPUP_RESULT.AFFIRMATIVE;
+}
+
+async function restoreConnectionProfile(state) {
+    const reference = state.connectionProfile;
+    const select = document.getElementById('connection_profiles');
+    const profile = resolveConnectionProfile(reference);
+    const id = profile?.id ?? '';
+    if (!select || !profile || !Array.from(select.options).some(option => option.value === id)) throw new Error('连接配置不可用。');
+
+    // A native change loads several settings asynchronously, even when
+    // reselecting the same profile after its settings were edited.
+    const event = event_types.CONNECTION_PROFILE_LOADED;
+    await new Promise((resolve, reject) => {
+        function cleanup() {
+            clearTimeout(timer);
+            eventSource.removeListener(event, loaded);
+        }
+        function loaded(name) {
+            if (select.value !== id || (profile && name !== profile.name)) return;
+            cleanup();
+            resolve();
+        }
+        const timer = setTimeout(() => {
+            cleanup();
+            reject(new Error('等待连接配置加载超时，请检查连接管理器。'));
+        }, 15000);
+        eventSource.on(event, loaded);
+        select.value = id;
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+}
+
 function captureApiState() {
     const state = {
         // This scope intentionally represents SillyTavern's Chat Completion
@@ -1461,6 +1543,12 @@ async function applyApiState(state, isCurrent) {
 function apiStateLines(state) {
     if (!state) return [];
     const lines = [`主 API：${API_MAIN_LABELS.openai}`];
+    if (state.connectionProfile) {
+        const profile = resolveConnectionProfile(state.connectionProfile);
+        lines.push(`连接配置：${profile?.name || state.connectionProfile.name}`);
+        if (profile?.preset) lines.push(`关联预设：${profile.preset}`);
+        return lines;
+    }
     if (state.chatCompletion?.values?.chat_completion_source) lines.push(`聊天补全来源：${state.chatCompletion.values.chat_completion_source}`);
     if (state.chatCompletion?.model) lines.push(`模型：${state.chatCompletion.model}`);
     const source = state.chatCompletion?.values?.chat_completion_source;
@@ -2189,7 +2277,16 @@ function ensureVersionForSnapshot(type) {
     return true;
 }
 
-async function buildSnapshot(name, scopes) {
+async function buildSnapshot(name, scopes, previous = null, profileId = undefined) {
+    const id = profileId ?? previous?.payload?.api?.connectionProfile?.id;
+    const api = scopes.api ? (id ? profileState(id) : captureApiState()) : null;
+    const preset = scopes.preset ? capturePreset() : null;
+    const finalApi = scopes.api ? api : previous?.payload?.api;
+    const finalPreset = scopes.preset ? preset : previous?.payload?.preset;
+    if ((scopes.api || scopes.preset) && !validateProfilePair(finalApi, finalPreset)) return null;
+    if (api?.connectionProfile && heldScopes(scopes).length === 1
+        && !heldScopes(previous?.scopes).some(key => key !== 'api')
+        && previous?.payload?.api?.connectionProfile?.id !== id && !await confirmProfileOnly()) return null;
     // Before validating, not after: the check below refuses to build a snapshot
     // when a version scope has no version, so creating one has to happen first
     // or the setting could never take effect.
@@ -2212,16 +2309,16 @@ async function buildSnapshot(name, scopes) {
             persona: persona ? { versionId: currentPersonaVersion()?.id ?? null, versionName: currentPersonaVersion()?.name ?? '当前未命名状态', data: persona } : null,
             theme: scopes.theme ? captureTheme() : null,
             worldInfo: scopes.worldInfo ? await captureWorldInfo(scopes.worldSources) : null,
-            preset: scopes.preset ? capturePreset() : null,
-            api: scopes.api ? captureApiState() : null,
+            preset,
+            api,
             regex: scopes.regex ? captureRegex(scopes.regexSources) : null,
         },
     };
     return snapshot;
 }
 
-async function createSnapshot(name, scopes, group = '') {
-    const snapshot = await buildSnapshot(name, scopes);
+async function createSnapshot(name, scopes, group = '', profileId = '') {
+    const snapshot = await buildSnapshot(name, scopes, null, profileId);
     if (!snapshot) return null;
     snapshot.group = group;
     settings().snapshots.push(snapshot);
@@ -2260,7 +2357,7 @@ const VERSION_SCOPES = new Set(['character', 'persona']);
  * @param {boolean} [options.addMissing=false] Also refresh scopes the snapshot does not currently hold
  * @returns {Promise<boolean>} Whether anything changed
  */
-async function refreshSnapshotScopes(snapshot, scopeKeys, { addMissing = false, worldSources = null, regexSources = null } = {}) {
+async function refreshSnapshotScopes(snapshot, scopeKeys, { addMissing = false, worldSources = null, regexSources = null, profileId } = {}) {
     // Without "add missing", a picked scope only applies to snapshots that
     // already record it, so a batch never cross-contaminates.
     const applicable = scopeKeys.filter(key => addMissing || snapshot.scopes?.[key] === true);
@@ -2278,7 +2375,7 @@ async function refreshSnapshotScopes(snapshot, scopeKeys, { addMissing = false, 
         if (!applicable.includes(key)) captureScopes[key] = false;
     }
 
-    const fresh = await buildSnapshot(snapshot.name, normalizedSnapshotScopes(captureScopes));
+    const fresh = await buildSnapshot(snapshot.name, normalizedSnapshotScopes(captureScopes), snapshot, profileId);
     if (!fresh) return false;
 
     snapshot.payload ??= {};
@@ -2427,7 +2524,7 @@ async function updateSnapshot(snapshot) {
         return true;
     }
 
-    const replacement = await buildSnapshot(snapshot.name, snapshot.scopes);
+    const replacement = await buildSnapshot(snapshot.name, snapshot.scopes, snapshot);
     if (!replacement) return false;
     Object.assign(snapshot, replacement, { id: snapshot.id, name: snapshot.name, group: snapshot.group ?? '', createdAt: snapshot.createdAt, updatedAt: Date.now() });
     saveSettingsDebounced();
@@ -2476,7 +2573,11 @@ async function batchRemoveScopes(ids = []) {
     if (!keys.length) return toastr.info('没有选择任何范围。', '一键快照');
 
     const labels = keys.map(key => SNAPSHOT_SCOPE_LABELS[key]).join('、');
-    if (!await Popup.show.confirm('移除记录范围', `这 ${targets.length} 个快照将不再记录${labels}，已经记下的内容会丢失。`)) return;
+    const onlyProfiles = targets.filter(item => item.payload?.api?.connectionProfile && !keys.includes('api')
+        && heldScopes(item.scopes).some(key => keys.includes(key))
+        && heldScopes(item.scopes).every(key => key === 'api' || keys.includes(key))).length;
+    const reminder = onlyProfiles ? `移除后有 ${onlyProfiles} 份快照只保留连接配置。` : '';
+    if (!await Popup.show.confirm('移除记录范围', `这 ${targets.length} 个快照将不再记录${labels}，已经记下的内容会丢失。${reminder}`)) return;
 
     let changed = 0;
     for (const snapshot of targets) {
@@ -2548,12 +2649,18 @@ async function batchUpdateSnapshots(ids = []) {
     }
 
     const addMissing = feature('snapshot.addMissingScope');
+    let missingApiSource;
+    if (addMissing && chosen?.scopes.includes('api') && targets.some(item => !item.scopes?.api)) {
+        missingApiSource = await chooseApiSource();
+        if (missingApiSource == null) return;
+    }
     let changed = 0;
     let skipped = 0;
     for (const snapshot of targets) {
         const keys = chosen?.scopes ?? heldScopes(snapshot.scopes);
         const applied = keys.length && await refreshSnapshotScopes(snapshot, keys, {
             addMissing: Boolean(chosen) && addMissing,
+            profileId: snapshot.scopes?.api ? undefined : missingApiSource,
             worldSources: chosen?.worldSources,
             regexSources: chosen?.regexSources,
         });
@@ -2562,7 +2669,7 @@ async function batchUpdateSnapshots(ids = []) {
     }
 
     if (changed) saveSettingsDebounced();
-    toastr.success(`已更新 ${changed} 个快照${skipped ? `，跳过 ${skipped} 个（未包含所选范围）` : ''}。`, '一键快照');
+    if (changed) toastr.success(`已更新 ${changed} 个快照${skipped ? `，跳过 ${skipped} 个` : ''}。`, '一键快照');
 }
 
 function normalizedSnapshotScopes(scopes = {}) {
@@ -2733,6 +2840,8 @@ function snapshotCanBindCurrentChat(snapshot, { notify = false, allowUserChange 
 
 async function applySnapshot(snapshot, { silent = false, skipMismatchPrompt = false, excludeChatWorldbook = false, persistCharacter = true, allowThemeOverride = false } = {}) {
     if (!snapshot || applying) return false;
+    const useProfile = snapshot.scopes?.api && snapshot.payload?.api?.connectionProfile;
+    if (useProfile && !validateProfilePair(snapshot.payload.api, snapshot.scopes.preset ? snapshot.payload.preset : null)) return false;
     const visit = chatVisit;
     const key = currentChatKey();
     const isCurrent = () => visit === chatVisit && key === currentChatKey() && feature('snapshot');
@@ -2770,12 +2879,14 @@ async function applySnapshot(snapshot, { silent = false, skipMismatchPrompt = fa
         if (snapshot.scopes?.persona && !compatibility.personaMismatch && isCurrent()) await applySnapshotPersonaVersion(payload.persona, isCurrent);
         if (snapshot.scopes?.theme && !compatibility.themeMismatch && isCurrent()) await applyTheme(payload.theme, isCurrent);
         if (snapshot.scopes?.worldInfo && isCurrent()) await applyWorldInfo(payload.worldInfo, { excludedSources, isCurrent });
+        // Load the profile before restoring any explicit prompt or regex choices.
+        if (useProfile && isCurrent()) await restoreConnectionProfile(payload.api);
         // Loading a native preset may restore its own linked connection and
         // start a status check. Apply it first; the snapshot's Chat
         // Completion state must be the final authority when both scopes are
         // selected (for example, “preset A + API B”).
         if (snapshot.scopes?.preset && isCurrent()) await applyPreset(payload.preset, isCurrent);
-        if (snapshot.scopes?.api && isCurrent()) await applyApiState(payload.api, isCurrent);
+        if (snapshot.scopes?.api && !useProfile && isCurrent()) await applyApiState(payload.api, isCurrent);
         if (snapshot.scopes?.regex && isCurrent()) await applyRegex(payload.regex, isCurrent);
         if (!isCurrent()) return false;
         const value = binding();
@@ -5095,7 +5206,7 @@ function singleScopeSnapshots() {
         const keys = heldScopes(snapshot.scopes);
         if (keys.length !== 1) continue;
         const key = keys[0];
-        if (VERSION_SCOPES.has(key)) continue;
+        if (VERSION_SCOPES.has(key) || !feature(`snapshot.quickSwitch.${key}`)) continue;
         const state = snapshot.payload?.[key];
         if (!state || (key === 'preset' && state.api !== main_api)) continue;
         if (!byScope.has(key)) byScope.set(key, []);
@@ -5312,7 +5423,7 @@ function toggleSnapshotMenu(button, key) {
     snapshotMenu?.close();
     if (wasOpen || applying) return;
     const favorites = key === 'favorites';
-    if (!favorites && !feature('snapshot.quickSwitch')) return refreshSnapshotShortcuts();
+    if (!favorites && !feature(`snapshot.quickSwitch.${key}`)) return refreshSnapshotShortcuts();
 
     const scopeLabel = singleScopeLabel(key);
     const menu = $('<section class="list-group ocs-snapshot-menu"></section>').attr('aria-label', button.title);
@@ -5503,10 +5614,15 @@ function toggleSnapshotMenu(button, key) {
             if (!sourceGrid) return null;
             return Object.fromEntries(sourceGrid.find('input:checked').toArray().map(input => [input.value, true]));
         };
-        const suggestedName = () => uniqueQuickSnapshotName(defaultSingleScopeSnapshotName(key, readSelectedSources()));
+        const apiSelect = key === 'api' ? apiSourceSelect() : null;
+        const suggestedName = () => uniqueQuickSnapshotName(resolveConnectionProfile({ id: apiSelect?.val() })?.name || defaultSingleScopeSnapshotName(key, readSelectedSources()));
         const syncPlaceholder = () => {
             nameInput.attr('placeholder', suggestedName());
         };
+        if (apiSelect) {
+            apiSelect.on('change', syncPlaceholder);
+            form.append($('<label class="ocs-quick-save-field"></label>').append('<span>记录方式</span>', apiSelect));
+        }
 
         if (sourceConfig) {
             const savedSources = settings().lastCaptureScopes?.[sourceConfig.sourcesKey] ?? {};
@@ -5548,7 +5664,7 @@ function toggleSnapshotMenu(button, key) {
             busy = true;
             submitBtn.prop('disabled', true);
             try {
-                const snapshot = await createSnapshot(finalName, scopes, group);
+                const snapshot = await createSnapshot(finalName, scopes, group, apiSelect?.val());
                 if (!snapshot) return;
                 if (group && !settings().snapshotGroups.includes(group)) {
                     settings().snapshotGroups.push(group);
@@ -5572,6 +5688,7 @@ function toggleSnapshotMenu(button, key) {
     snapshotMenu = { button, close, update: position.update };
     button.setAttribute('aria-expanded', 'true');
     const outside = event => {
+        if (busy && event.target.closest?.('dialog')) return;
         if (!button.contains(event.target) && !menu[0].contains(event.target)) close();
     };
     const options = { capture: true, signal: events.signal };
@@ -5605,7 +5722,6 @@ function toggleSnapshotMenu(button, key) {
 
 function refreshSnapshotShortcuts() {
     snapshotMenu?.close();
-    const enabled = feature('snapshot.quickSwitch');
     const presetApi = main_api === 'koboldhorde' ? 'kobold' : main_api;
     const anchors = {
         preset: presetApi === 'openai' ? '#update_oai_preset' : `#respective-presets-block [data-preset-manager-update="${CSS.escape(presetApi)}"]`,
@@ -5617,7 +5733,7 @@ function refreshSnapshotShortcuts() {
     for (const [key, label] of SNAPSHOT_SCOPE_TAGS) {
         const id = `ocs-switch-${key}`;
         const existing = document.getElementById(id);
-        const anchor = enabled && anchors[key] && document.querySelector(anchors[key]);
+        const anchor = anchors[key] && feature(`snapshot.quickSwitch.${key}`) && document.querySelector(anchors[key]);
         if (!anchor) {
             existing?.remove();
             continue;
@@ -6030,10 +6146,6 @@ function syncWorldPayload(snapshot) {
  * sit in several slots at once, so the slot is a property of the book here and
  * not the heading it lives under.
  *
- * Edits are written as they are made, matching the rest of the extension --
- * there is no draft to lose, and no second button whose meaning depends on
- * what was touched first.
- *
  * @param {object} snapshot Snapshot to edit in place
  * @param {() => void} rerender Rebuilds this section after a structural change
  * @param {{avatar: string, chatId: string, world: string}[]} [chatWorlds] Chat lorebook bindings
@@ -6054,7 +6166,6 @@ function renderWorldEditor(snapshot, rerender, chatWorlds = []) {
     /** @param {boolean} structural Whether rows appeared or disappeared */
     const commit = (structural = false) => {
         syncWorldPayload(snapshot);
-        saveSettingsDebounced();
         if (structural) rerender();
     };
 
@@ -6437,7 +6548,12 @@ function scopeBadges(snapshot, onChange = () => {}) {
 
     /** Records one scope from the current state, leaving the others alone. */
     const capture = async (key) => {
-        const applied = await refreshSnapshotScopes(snapshot, [key], { addMissing: true });
+        let profileId;
+        if (key === 'api') {
+            profileId = await chooseApiSource(snapshot.payload?.api?.connectionProfile);
+            if (profileId == null) return false;
+        }
+        const applied = await refreshSnapshotScopes(snapshot, [key], { addMissing: true, profileId });
         // buildSnapshot already explains exactly why it refused, so a second,
         // vaguer toast on top of it only adds noise.
         if (!applied) return false;
@@ -6452,7 +6568,11 @@ function scopeBadges(snapshot, onChange = () => {}) {
         for (const [key, label] of present) {
             const tag = $('<span class="ocs-scope-badge ocs-scope-tag"></span>');
             const configuration = SNAPSHOT_SCOPE_SOURCE_OPTIONS[key];
-            if (configuration) {
+            if (key === 'api') {
+                tag.append($('<button type="button" class="ocs-scope-tag-configure" title="更改 API 记录方式"></button>')
+                    .text(snapshot.payload.api?.connectionProfile ? '连接配置' : label)
+                    .on('click', () => capture(key)));
+            } else if (configuration) {
                 tag.append($('<button type="button" class="ocs-scope-tag-configure"></button>')
                     .attr('title', `编辑${label}的记录来源`)
                     .text(label)
@@ -6472,7 +6592,9 @@ function scopeBadges(snapshot, onChange = () => {}) {
                 .attr({ title: `不再记录${label}`, 'aria-label': `不再记录${label}` })
                 .append('<i class="fa-solid fa-xmark"></i>')
                 .on('click', async () => {
-                    if (!await Popup.show.confirm('移除记录范围', `这个快照将不再记录${label}，已经记下的内容会丢失。`)) return;
+                    const reminder = key !== 'api' && snapshot.payload?.api?.connectionProfile && present.length === 2
+                        ? '移除后只保留连接配置。' : '';
+                    if (!await Popup.show.confirm('移除记录范围', `这个快照将不再记录${label}，已经记下的内容会丢失。${reminder}`)) return;
                     removeSnapshotScope(snapshot, key);
                     saveSettingsDebounced();
                     onChange();
@@ -6552,10 +6674,9 @@ async function setSnapshotGroup(snapshot) {
 /** Marks a version scope that should get a fresh "初始版本" on finishing. */
 const PENDING_INITIAL_VERSION = '__ocs_pending_initial__';
 
-async function showSnapshotContents(snapshot, onChange = () => {}) {
-    // Bound to the snapshot's own object, not a stand-in: edit mode writes
-    // through this reference, and `?? {}` would hand back a detached copy for
-    // a snapshot that has no payload yet.
+async function showSnapshotContents(original, onChange = () => {}) {
+    // Keep unfinished and conflicting combinations out of debounced saves.
+    const snapshot = deepClone(original);
     snapshot.payload ??= {};
     const payload = snapshot.payload;
     const root = $('<div class="ocs-contents-popup"></div>');
@@ -6569,10 +6690,6 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
     // Edit mode belongs to the page rather than to one section, so the sections
     // that become editable later join it without growing a button each.
     let editing = false;
-    // Closing the popup mid-edit means the same as cancelling: nothing was
-    // confirmed, so nothing should stick. Set once edit mode exists.
-    let discardEdits = () => {};
-
     /**
      * Sections that swap between a read-only and an editable rendering.
      *
@@ -6618,20 +6735,15 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
                 event.stopPropagation();
                 if (!await Popup.show.confirm('移除记录范围', `这个快照将不再记录${label}，已经记下的内容会丢失。`)) return;
                 removeSnapshotScope(snapshot, scope);
-                saveSettingsDebounced();
                 renderSections();
             });
         if (node.is('details')) node.children('summary').append(button);
         else node.append(button);
     };
-    // Edits are written as they are made, so undoing them means keeping a copy
-    // from before the mode was entered. The recorded sources travel with it:
-    // filing a book into a slot switches that source on.
-    let restorePoint = null;
     // Resolved once on entering edit mode: reading a chat that is not open
     // costs a request, and the answer cannot change while the popup is up.
     let chatWorlds = [];
-    const EDITABLE_SCOPES = ['character', 'persona', 'theme', 'worldInfo', 'preset', 'regex'];
+    const EDITABLE_SCOPES = Object.keys(SNAPSHOT_SCOPE_LABELS);
     if (feature('snapshot.contentEditor') && EDITABLE_SCOPES.some(scope => snapshot.scopes?.[scope])) {
         const toggle = $('<button type="button" class="ocs-button ocs-content-edit-toggle">修改</button>');
         const cancel = $('<button type="button" class="ocs-button ocs-content-edit-cancel">取消</button>');
@@ -6642,8 +6754,6 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
             .attr({ title: '添加记录范围', 'aria-label': '添加记录范围' });
 
         addScope.on('click', async () => {
-            // `api` is left out: it has no editor, so adding it here would
-            // record the live connection and then offer no way to change it.
             const missing = Object.entries(SNAPSHOT_SCOPE_LABELS)
                 .filter(([key]) => snapshot.scopes?.[key] !== true && emptyScopePayload(key));
             if (!missing.length) return toastr.info('这个快照已经记录了所有可编辑的范围。', '一键快照');
@@ -6668,7 +6778,6 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
             snapshot.scopes[key] = true;
             if (key === 'regex') snapshot.scopes.regexSources = Object.fromEntries(REGEX_SCOPE_TYPES.map(([source]) => [source, true]));
             snapshot.updatedAt = Date.now();
-            saveSettingsDebounced();
             renderSections();
         });
 
@@ -6696,13 +6805,18 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
                 toastr.info(`已为「${record.data?.name || version.data?.name || ''}」新建「初始版本」。`, '一键快照');
             }
             if (!created) return;
-            saveSettingsDebounced();
             refreshVersionIndicators();
         };
 
-        const leave = () => {
+        const leave = (commit = false) => {
             editing = false;
-            materialisePendingVersions();
+            if (commit) {
+                materialisePendingVersions();
+                original.payload = deepClone(payload);
+                original.scopes = deepClone(snapshot.scopes);
+                original.updatedAt = snapshot.updatedAt;
+                saveSettingsDebounced();
+            }
             toggle.text('修改').removeClass('ocs-active');
             cancel.removeClass('is-shown');
             addScope.removeClass('is-shown');
@@ -6714,42 +6828,23 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
             onChange();
         };
 
-        /** Puts everything back the way it was on entering edit mode. */
-        const revert = () => {
-            if (!restorePoint) return false;
-            // Restored into the existing object rather than replacing it:
-            // every section holds a reference to this one, and swapping it out
-            // would leave them all editing something detached.
-            for (const key of Object.keys(payload)) delete payload[key];
-            Object.assign(payload, deepClone(restorePoint.payload));
-            snapshot.scopes = deepClone(restorePoint.scopes);
-            snapshot.updatedAt = restorePoint.updatedAt;
-            saveSettingsDebounced();
-            return true;
-        };
-
         cancel.on('click', () => {
-            revert();
+            for (const key of Object.keys(payload)) delete payload[key];
+            Object.assign(payload, deepClone(original.payload ?? {}));
+            snapshot.scopes = deepClone(original.scopes ?? {});
+            snapshot.updatedAt = original.updatedAt;
             leave();
         });
 
-        discardEdits = () => {
-            if (!editing) return;
-            // Not `leave()`: the popup is already gone, so there is nothing to
-            // redraw, and any "create a version on finish" choice must not be
-            // acted on either.
-            editing = false;
-            if (revert()) onChange();
-        };
-
         toggle.on('click', async () => {
-            if (editing) return leave();
+            if (editing) {
+                if (snapshot.scopes.api && payload.api?.pendingApi) return toastr.info('请选择 API 记录方式。', '一键快照');
+                if (snapshot.scopes.api && !validateProfilePair(payload.api, snapshot.scopes.preset ? payload.preset : null)) return;
+                if (snapshot.scopes.api && payload.api?.connectionProfile && heldScopes(snapshot.scopes).length === 1
+                    && !await confirmProfileOnly()) return;
+                return leave(true);
+            }
             editing = true;
-            restorePoint = {
-                payload: deepClone(payload),
-                scopes: deepClone(snapshot.scopes ?? {}),
-                updatedAt: snapshot.updatedAt,
-            };
             if (snapshot.scopes?.worldInfo) chatWorlds = await allChatWorlds();
             toggle.text('完成').addClass('ocs-active');
             cancel.addClass('is-shown');
@@ -7025,7 +7120,6 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
                         data: { ...(record?.data ?? {}), avatar, name: nameOf(avatar) || fallback },
                     };
                     snapshot.updatedAt = Date.now();
-                    saveSettingsDebounced();
                     return;
                 }
                 const picked = (settings()[store]?.[avatar] ?? []).find(version => version.id === versionId);
@@ -7041,7 +7135,6 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
                     data: { ...(record?.data ?? {}), avatar, name: nameOf(avatar) || fallback },
                 };
                 snapshot.updatedAt = Date.now();
-                saveSettingsDebounced();
             });
         }, scope);
     };
@@ -7062,7 +7155,6 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
             return selectRow('界面美化', themes.map(name => ({ value: name, label: name })), savedName, (value) => {
                 payload.theme = { name: value };
                 snapshot.updatedAt = Date.now();
-                saveSettingsDebounced();
             });
         }, 'theme');
     }
@@ -7187,7 +7279,6 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
                 })));
                 state.parameters = presetParametersOf(preset);
                 snapshot.updatedAt = Date.now();
-                saveSettingsDebounced();
                 renderSections();
             };
             body.append(selectRow('预设与条目', presetOptions(), state.presetName ?? '', loadStateFromPreset));
@@ -7210,7 +7301,6 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
                         input.on('change', function () {
                             parameters[key] = this.checked;
                             snapshot.updatedAt = Date.now();
-                            saveSettingsDebounced();
                         });
                         row.append($('<label class="ocs-world-entry ocs-content-param-toggle"></label>').append(input, '<i class="ocs-toggle-icon"></i>'));
                     } else {
@@ -7225,7 +7315,6 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
                             // writes back what the preset control expects.
                             parameters[key] = numeric ? (raw === '' ? null : Number(raw)) : raw;
                             snapshot.updatedAt = Date.now();
-                            saveSettingsDebounced();
                         });
                         row.append(input);
                     }
@@ -7262,7 +7351,6 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
                     entry.rawEnabled = this.checked;
                     syncSnapshotGroupMemberStates(gates, entries, 'identifiers', 'identifier');
                     snapshot.updatedAt = Date.now();
-                    saveSettingsDebounced();
                     afterChange();
                 });
                 return $('<label class="ocs-world-entry"></label>').append(input, '<i class="ocs-toggle-icon"></i>', $('<span></span>').text(entry.label || entry.identifier));
@@ -7317,7 +7405,6 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
                     }
                     syncSnapshotGroupMemberStates(gates, entries, 'identifiers', 'identifier');
                     snapshot.updatedAt = Date.now();
-                    saveSettingsDebounced();
                     renderSections();
                 });
                 return button;
@@ -7335,7 +7422,6 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
                     syncSnapshotGroupMemberStates(gates, entries, 'identifiers', 'identifier');
                     refresh();
                     snapshot.updatedAt = Date.now();
-                    saveSettingsDebounced();
                 });
                 return button;
             };
@@ -7400,12 +7486,25 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
             return isEditing ? buildPresetEditor(isEditing) : buildPresetView();
         });
     }
-    if (snapshot.scopes?.api) {
+    mount((isEditing, rerender) => {
+        if (!snapshot.scopes?.api) return null;
         const state = payload.api ?? {};
-        const section = makeDrawer('ocs-content-section ocs-content-api', 'API', state.chatCompletion?.model || API_MAIN_LABELS[state.mainApi] || '未选择');
-        drawerBody(section).append(itemList(apiStateLines(state), '该快照未保存 API 设置'));
-        root.append(section);
-    }
+        const reference = state.connectionProfile;
+        const name = resolveConnectionProfile(reference)?.name || reference?.name;
+        const section = makeDrawer('ocs-content-section ocs-content-api', reference ? '连接配置' : 'API', name || state.chatCompletion?.model || API_MAIN_LABELS[state.mainApi] || '未选择');
+        if (isEditing) {
+            const select = apiSourceSelect(reference, state.chatCompletion && !reference ? '已记录的 API 参数' : '记录当前 API 参数');
+            if (state.pendingApi) select.prepend('<option value="pending" disabled>请选择记录方式</option>').val('pending');
+            select.on('change', () => {
+                payload.api = select.val() ? profileState(select.val()) : captureApiState();
+                snapshot.updatedAt = Date.now();
+                rerender();
+            });
+            drawerBody(section).append(select);
+        }
+        if (!state.pendingApi) drawerBody(section).append(itemList(apiStateLines(state), '该快照未保存 API 设置'));
+        return section;
+    }, 'api');
     {
         const REGEX_SOURCE_TITLES = [['global', '全局正则'], ['scoped', '角色局部正则'], ['preset', '当前预设正则']];
         const REGEX_SOURCE_TYPES = { global: SCRIPT_TYPES.GLOBAL, scoped: SCRIPT_TYPES.SCOPED, preset: SCRIPT_TYPES.PRESET };
@@ -7440,7 +7539,6 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
                     context.characterName = owners.find(owner => owner.value === value)?.label ?? '';
                     loadRegexScripts(source, 'scoped', SCRIPT_TYPES.SCOPED, value);
                     snapshot.updatedAt = Date.now();
-                    saveSettingsDebounced();
                     renderSections();
                 });
             }
@@ -7452,7 +7550,6 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
                 context.presetApi = getCurrentPresetAPI();
                 loadRegexScripts(source, 'preset', SCRIPT_TYPES.PRESET, value);
                 snapshot.updatedAt = Date.now();
-                saveSettingsDebounced();
                 renderSections();
             });
         };
@@ -7505,7 +7602,6 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
                             snapshot.scopes.regexSources ??= {};
                             snapshot.scopes.regexSources[key] = true;
                             snapshot.updatedAt = Date.now();
-                            saveSettingsDebounced();
                             renderSections();
                         }));
                 }
@@ -7538,7 +7634,6 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
                             snapshot.scopes.regexSources ??= {};
                             snapshot.scopes.regexSources[key] = false;
                             snapshot.updatedAt = Date.now();
-                            saveSettingsDebounced();
                             renderSections();
                         }));
                 }
@@ -7591,7 +7686,6 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
                     input.on('change', function () {
                         script.enabled = this.checked;
                         snapshot.updatedAt = Date.now();
-                        saveSettingsDebounced();
                         afterChange();
                     });
                     return $('<label class="ocs-world-entry"></label>').append(input, '<i class="ocs-toggle-icon"></i>', $('<span></span>').text(script.label || script.id));
@@ -7621,7 +7715,6 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
                         const value = !sync();
                         for (const script of members) script.enabled = value;
                         snapshot.updatedAt = Date.now();
-                        saveSettingsDebounced();
                         renderSections();
                     });
                     return button;
@@ -7654,14 +7747,15 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
      * Deliberately not a capture of the current state: this page exists to
      * assemble a snapshot piece by piece, and seeding it from whatever happens
      * to be loaded would mean deleting someone else's settings before choosing
-     * your own. `api` is the exception -- it has no editor, so there is nothing
-     * to fill in and recording the live connection is the only thing it can do.
+     * your own.
      *
      * @param {string} key Scope key
      * @returns {object|null} Payload shell, or null to record from the current state
      */
     const emptyScopePayload = (key) => {
         switch (key) {
+            case 'api':
+                return { pendingApi: true };
             case 'character':
             case 'persona':
                 return { versionId: null, versionName: '', data: {} };
@@ -7689,7 +7783,6 @@ async function showSnapshotContents(snapshot, onChange = () => {}) {
     };
 
     await showOcsPopup(root);
-    discardEdits();
 }
 
 /** Per-page choices for the snapshot library, mirroring SillyTavern's lists. */
@@ -8020,7 +8113,7 @@ async function openSnapshotPopup({ library = false } = {}) {
                         <label class="checkbox_label ocs-scope" for="ocs-scope-theme"><input id="ocs-scope-theme" type="checkbox" value="theme" data-snapshot-scope checked>界面美化</label>
                         <div class="ocs-world-scope is-enabled"><label class="checkbox_label ocs-scope" for="ocs-scope-world"><input id="ocs-scope-world" type="checkbox" value="worldInfo" data-snapshot-scope checked>世界书与条目</label><div class="ocs-world-sources"><label class="checkbox_label ocs-scope" for="ocs-world-global"><input id="ocs-world-global" type="checkbox" value="global" checked>全局世界书</label><label class="checkbox_label ocs-scope" for="ocs-world-char-main"><input id="ocs-world-char-main" type="checkbox" value="characterMain" checked>角色主世界书</label><label class="checkbox_label ocs-scope" for="ocs-world-char-extra"><input id="ocs-world-char-extra" type="checkbox" value="characterExtra" checked>角色附加世界书</label><label class="checkbox_label ocs-scope" for="ocs-world-user"><input id="ocs-world-user" type="checkbox" value="user" checked>用户绑定世界书</label><label class="checkbox_label ocs-scope" for="ocs-world-chat"><input id="ocs-world-chat" type="checkbox" value="chat" checked>聊天世界书</label></div></div>
                         <label class="checkbox_label ocs-scope" for="ocs-scope-preset"><input id="ocs-scope-preset" type="checkbox" value="preset" data-snapshot-scope checked>预设与条目</label>
-                        <label class="checkbox_label ocs-scope" for="ocs-scope-api"><input id="ocs-scope-api" type="checkbox" value="api" data-snapshot-scope checked>聊天补全 API</label>
+                        <div class="ocs-api-capture"><label class="checkbox_label ocs-scope" for="ocs-scope-api"><input id="ocs-scope-api" type="checkbox" value="api" data-snapshot-scope checked>聊天补全 API</label></div>
                         <div class="ocs-world-scope is-enabled ocs-regex-scope"><label class="checkbox_label ocs-scope" for="ocs-scope-regex"><input id="ocs-scope-regex" type="checkbox" value="regex" data-snapshot-scope checked>正则规则</label><div class="ocs-world-sources"><label class="checkbox_label ocs-scope" for="ocs-regex-global"><input id="ocs-regex-global" type="checkbox" value="global" checked>全局正则</label><label class="checkbox_label ocs-scope" for="ocs-regex-scoped"><input id="ocs-regex-scoped" type="checkbox" value="scoped" checked>角色局部正则</label><label class="checkbox_label ocs-scope" for="ocs-regex-preset"><input id="ocs-regex-preset" type="checkbox" value="preset" checked>当前预设正则</label></div></div>
                     </div>
                     <button class="ocs-button ocs-primary ocs-capture-button"><i class="fa-solid fa-camera"></i> 保存快照</button>
@@ -8028,6 +8121,10 @@ async function openSnapshotPopup({ library = false } = {}) {
                 <section class="ocs-library"><div class="ocs-library-heading"><div><h4>快照库</h4></div><div class="ocs-library-controls"><input class="text_pole ocs-library-search" type="search" placeholder="搜索快照名称"><select class="text_pole ocs-library-filter"></select></div><div class="ocs-library-tools"><button type="button" class="ocs-button ocs-icon-button ocs-library-expand" title="全部展开"><i class="fa-solid fa-angles-down"></i></button><button type="button" class="ocs-button ocs-icon-button ocs-library-collapse" title="全部折叠"><i class="fa-solid fa-angles-up"></i></button><button type="button" class="ocs-button ocs-icon-button ocs-library-bulk" title="批量操作"><i class="fa-solid fa-list-check"></i></button><span class="ocs-library-bulk-only ocs-bulk-count">0</span><button type="button" class="ocs-button ocs-icon-button ocs-library-bulk-only ocs-bulk-all" title="全选 / 取消全选"><i class="fa-solid fa-check-double"></i></button><button type="button" class="ocs-button ocs-icon-button ocs-library-bulk-only ocs-bulk-refresh" title="更新选中的快照"><i class="fa-solid fa-rotate"></i></button><button type="button" class="ocs-button ocs-icon-button ocs-library-bulk-only ocs-bulk-drop" title="移除选中快照的某个范围"><i class="fa-solid fa-eraser"></i></button><button type="button" class="ocs-button ocs-icon-button ocs-library-bulk-only ocs-bulk-group" title="移动选中的快照到分组"><i class="fa-solid fa-folder-tree"></i></button><button type="button" class="ocs-button ocs-icon-button ocs-danger ocs-library-bulk-only ocs-bulk-delete" title="删除选中的快照"><i class="fa-solid fa-trash"></i></button></div><div class="ocs-library-footer"><div class="ocs-library-pagination"></div><select class="text_pole ocs-library-sort" title="排序方式"></select></div></div><div class="ocs-snapshot-list"></div></section>
             </div>
         </div>`);
+    const apiSelect = apiSourceSelect();
+    root.find('.ocs-api-capture').append(apiSelect);
+    const syncApiSelect = () => apiSelect.prop('hidden', !root.find('#ocs-scope-api').prop('checked'));
+    root.find('#ocs-scope-api').on('change', syncApiSelect);
     const applyCaptureScopeSelection = () => {
         const saved = settings().lastCaptureScopes;
         root.find('input[data-snapshot-scope]').each((_, input) => {
@@ -8132,7 +8229,7 @@ async function openSnapshotPopup({ library = false } = {}) {
         scopes.regexSources = scopes.regex
             ? Object.fromEntries(root.find('.ocs-regex-scope .ocs-world-sources input:checked').toArray().map(input => [input.value, true]))
             : {};
-        const snapshot = await createSnapshot(String(root.find('.ocs-name').val() ?? ''), scopes, String(root.find('.ocs-capture-group').val() ?? ''));
+        const snapshot = await createSnapshot(String(root.find('.ocs-name').val() ?? ''), scopes, String(root.find('.ocs-capture-group').val() ?? ''), apiSelect.val());
         if (!snapshot) return;
         root.find('.ocs-name').val('');
         renderSnapshotList(root);
@@ -8157,6 +8254,7 @@ async function openSnapshotPopup({ library = false } = {}) {
         setSnapshotMobilePage(root, String($(event.currentTarget).data('ocsPage')));
     });
     applyCaptureScopeSelection();
+    syncApiSelect();
     if (library) {
         snapshotBulkMode = false;
         snapshotSelection.clear();

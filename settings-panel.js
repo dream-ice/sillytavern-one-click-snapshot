@@ -47,6 +47,13 @@ export const FEATURES = [
                 key: 'snapshot.quickSwitch',
                 label: '单范围快照快捷',
                 note: '在美化、世界书、预设、API、正则页面点击相机按钮，直接切换、保存或更新只记录了这一项的快照。',
+                children: [
+                    { key: 'snapshot.quickSwitch.preset', label: '预设' },
+                    { key: 'snapshot.quickSwitch.worldInfo', label: '世界书' },
+                    { key: 'snapshot.quickSwitch.api', label: 'API' },
+                    { key: 'snapshot.quickSwitch.regex', label: '正则' },
+                    { key: 'snapshot.quickSwitch.theme', label: '美化' },
+                ],
             },
             {
                 key: 'snapshot.favoriteShortcuts',
@@ -287,6 +294,7 @@ function renderChild(node) {
         // auto row and keep their height while the parent fades out.
         const nested = $('<div class="ocs-collapse ocs-sub-nest"></div>').toggleClass('is-open', ownFeatureValue(node));
         const inner = $('<div class="ocs-collapse-inner"></div>');
+        if (node.key === 'snapshot.quickSwitch') inner.addClass('ocs-shortcut-scopes');
         for (const child of node.children) inner.append(renderChild(child));
         nested.append(inner);
         row.append(nested);
