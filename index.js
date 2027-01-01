@@ -20,7 +20,7 @@ import {
     this_chid,
 } from '../../../../script.js';
 import { extension_settings, saveMetadataDebounced } from '../../../extensions.js';
-import { selected_group } from '../../../group-chats.js';
+import { groups as chatGroups, selected_group } from '../../../group-chats.js';
 import { accountStorage } from '../../../util/AccountStorage.js';
 import { getWorldInfoSettings, loadWorldInfo, onWorldInfoChange, saveWorldInfo, setWIOriginalDataValue, world_names } from '../../../world-info.js';
 import { PAGINATION_TEMPLATE, equalsIgnoreCaseAndAccents, getCharaFilename, getSortableDelay, localizePagination, paginationDropdownChangeHandler, renderPaginationDropdown } from '../../../utils.js';
@@ -34,6 +34,7 @@ import { allowPresetScripts, allowScopedScripts, disallowPresetScripts, disallow
 import { DiffMatchPatch, Popper } from '../../../../lib.js';
 import { installPersonaManager, setPersonaManagerEnabled } from './persona-manager.js';
 import { favoriteBallSize, feature, initFeatures, installFeatureSettings, onFeatureChange, setQuickTagsAvailable } from './settings-panel.js';
+import { openBindingManager } from './binding-manager.js';
 import { installQuickTagsBridge } from './quick-tags.js';
 
 const EXTENSION_KEY = 'one_click_snapshot';
@@ -113,6 +114,7 @@ function settings() {
     value.snapshots ??= [];
     value.snapshotGroups ??= [];
     value.snapshotBindings ??= {};
+    value.chatOverrides ??= {};
     value.characterBindings ??= {};
     value.greetingBindings ??= {};
     value.schemaVersion = Math.max(Number(value.schemaVersion) || 0, 7);
@@ -143,6 +145,33 @@ function binding() {
     if (value.boundSnapshotId && !Object.hasOwn(value, 'snapshotId')) value.snapshotId = value.boundSnapshotId;
     if (value.enabled === undefined) value.enabled = true;
     return value;
+}
+
+// A null snapshotId explicitly masks the binding stored in an unopened chat.
+function resolveChatBinding(owner, id, metadata, overrides = settings().chatOverrides) {
+    const key = owner + '\u0000' + id;
+    const native = metadata?.[METADATA_KEY] ?? {};
+    const saved = overrides[key];
+    if (saved && (!saved.integrity || !metadata?.integrity || metadata.integrity === saved.integrity)) return saved;
+    if (!Object.hasOwn(native, 'snapshotId') && native.boundSnapshotId) return { ...native, snapshotId: native.boundSnapshotId };
+    return native;
+}
+
+// SillyTavern copies the live metadata when creating a new branch. Existing
+// branches must keep the binding they inherited at creation time.
+function mirrorBindingForNewBranches() {
+    const record = settings().chatOverrides[currentChatKey()];
+    if (!record || activeChatBinding() !== record) return;
+    const live = binding();
+    live.snapshotId = record.snapshotId;
+    live.enabled = record.enabled;
+    live.bindingParent = chat_metadata.main_chat ?? null;
+    live.compatibleOnly = record.compatibleOnly === true;
+}
+
+function activeChatBinding() {
+    const record = resolveChatBinding(chatOwner(), String(getCurrentChatId() ?? ''), chat_metadata);
+    return record.snapshotId && !getSnapshot(record.snapshotId) ? {} : record;
 }
 
 // A branch copies all plugin metadata, but SillyTavern replaces main_chat
@@ -2729,7 +2758,7 @@ function getSnapshot(snapshotId) {
 }
 
 function currentAppliedSnapshotId() {
-    const chatState = binding();
+    const chatState = activeChatBinding();
     // A manually applied snapshot is a chat state too, even when it is not
     // configured as this chat's automatic binding. Keep that state in the
     // chat metadata so reopening the library still puts it first.
@@ -2969,6 +2998,7 @@ async function bindSnapshot(snapshotId, { userMode: requestedUserMode = null } =
         }
         if (!isCurrent()) return false;
     }
+    delete settings().chatOverrides[currentChatKey()];
     const value = binding();
     value.snapshotId = snapshotId || null;
     value.bindingParent = chat_metadata.main_chat ?? null;
@@ -2983,6 +3013,7 @@ async function bindSnapshot(snapshotId, { userMode: requestedUserMode = null } =
 function bindCompatibleSnapshot(snapshotId) {
     const snapshot = getSnapshot(snapshotId);
     if (!snapshot) return false;
+    delete settings().chatOverrides[currentChatKey()];
     const value = binding();
     value.snapshotId = snapshot.id;
     value.bindingParent = chat_metadata.main_chat ?? null;
@@ -2997,13 +3028,6 @@ function bindCompatibleSnapshot(snapshotId) {
     return true;
 }
 
-function toggleBinding() {
-    const value = binding();
-    if (!value.snapshotId) return;
-    value.enabled = !value.enabled;
-    saveMetadataDebounced();
-}
-
 function currentChatReference() {
     const id = getCurrentChatId();
     if (!id) return null;
@@ -3014,6 +3038,7 @@ function currentChatReference() {
 function rememberCurrentChatBinding(snapshotId) {
     const chat = currentChatReference();
     if (!chat) return;
+    const inherited = inheritedBinding(activeChatBinding());
     const bindings = settings().snapshotBindings;
     for (const [id, chats] of Object.entries(bindings)) {
         // Branches and their parents share the same native integrity token.
@@ -3021,7 +3046,8 @@ function rememberCurrentChatBinding(snapshotId) {
         if (!bindings[id].length) delete bindings[id];
     }
     if (!snapshotId) return;
-    if (inheritedBinding(chat_metadata[METADATA_KEY])) chat.inherited = true;
+    if (inherited) chat.inherited = true;
+    chat.enabled = activeChatBinding().enabled !== false;
     bindings[snapshotId] ??= [];
     bindings[snapshotId].push(chat);
 }
@@ -3042,6 +3068,13 @@ function updateChatBindingAfterRename({ oldFileName, newFileName, avatarId, grou
     if (!oldId || !newId || oldId === newId) return;
     const owner = groupId ? `group:${groupId}` : `character:${avatarId}`;
     let changed = false;
+    const overrides = settings().chatOverrides;
+    const oldKey = owner + '\u0000' + oldId;
+    if (Object.hasOwn(overrides, oldKey)) {
+        overrides[owner + '\u0000' + newId] = overrides[oldKey];
+        delete overrides[oldKey];
+        changed = true;
+    }
     for (const [snapshotId, chats] of Object.entries(settings().snapshotBindings)) {
         const updated = (chats ?? []).map(chat => {
             if (chat?.id !== oldId || (chat.owner && chat.owner !== owner)) return chat;
@@ -3130,16 +3163,6 @@ function snapshotCanBindToCurrentCharacter(snapshot, { notify = false } = {}) {
     return true;
 }
 
-async function chooseCharacterBindingUserMode(snapshot, requirements, character, { purpose = '角色默认快照' } = {}) {
-    return chooseBindingUserMode(snapshot, requirements, {
-        purpose,
-        connected: getConnectedPersonas(character.avatar),
-        connectedMode: 'connect',
-        connectedLabel: '将该用户连接到此角色',
-        conflictMessage: `“${character.name}”已连接其他用户。继续后会以“仅应用兼容内容”绑定；该快照的用户版本与用户绑定世界书只会在用户匹配时应用。`,
-    });
-}
-
 async function chooseChatBindingUserMode(snapshot, requirements) {
     // A persona connected to the current character is selected natively when
     // this chat opens. Keep that higher-level relationship intact instead of
@@ -3182,63 +3205,6 @@ async function chooseBindingUserMode(snapshot, requirements, { purpose, connecte
     const result = await popup.show();
     if (result !== POPUP_RESULT.AFFIRMATIVE) return null;
     return root.find('input[name="ocs-character-user-policy"]:checked').val() === 'connect' ? connectedMode : 'compatible';
-}
-
-async function connectPersonaToCharacter(personaAvatar, characterAvatar) {
-    if (!power_user.persona_descriptions?.[personaAvatar] || !characterAvatar) return false;
-    // Use SillyTavern's native locking path rather than only mutating the
-    // connection array. Besides handling exclusivity correctly, this updates
-    // the lock icon in the persona page immediately.
-    if (user_avatar !== personaAvatar) await setUserAvatar(personaAvatar, { toastPersonaNameChange: false, navigateToCurrent: true });
-    await setPersonaLockState(true, 'character');
-    return getConnectedPersonas(characterAvatar).includes(personaAvatar);
-}
-
-async function bindSnapshotToCurrentCharacter(snapshot) {
-    if (!snapshotCanBindToCurrentCharacter(snapshot, { notify: true })) return false;
-    const character = currentCharacter();
-    if (!character?.avatar) return false;
-    const requirements = snapshotRequirements(snapshot);
-    const userMode = await chooseCharacterBindingUserMode(snapshot, requirements, character);
-    if (userMode === null) return false;
-    if (userMode === 'connect' && !await connectPersonaToCharacter(requirements.personaAvatar, character.avatar)) {
-        toastr.error('无法连接该用户到当前角色。', '一键快照');
-        return false;
-    }
-    settings().characterBindings[character.avatar] = { snapshotId: snapshot.id, enabled: true, userMode };
-    const snapshotTheme = themeNameFromPayload(snapshot.payload);
-    if (snapshot.scopes?.theme && snapshotTheme) setThemeManagerThemeForCharacter(character.avatar, snapshotTheme);
-    saveSettingsDebounced();
-    toastr.success(`已绑定为“${character.name}”的角色默认快照。`, '一键快照');
-    return true;
-}
-
-function unbindSnapshotFromCurrentCharacter(snapshotId) {
-    const character = currentCharacter();
-    if (!character?.avatar || settings().characterBindings[character.avatar]?.snapshotId !== snapshotId) return false;
-    removeThemeManagerThemeIfOwned(getSnapshot(snapshotId), character.avatar);
-    delete settings().characterBindings[character.avatar];
-    saveSettingsDebounced();
-    return true;
-}
-
-async function toggleCurrentCharacterBinding(snapshotId) {
-    const record = currentCharacterBinding();
-    if (!record || record.snapshotId !== snapshotId) return false;
-    const snapshot = getSnapshot(snapshotId);
-    const character = currentCharacter();
-    if (!snapshot || !character?.avatar) return false;
-    if (record.enabled !== false) {
-        record.enabled = false;
-        removeThemeManagerThemeIfOwned(snapshot, character.avatar);
-    } else {
-        if (!snapshotCanBindToCurrentCharacter(snapshot, { notify: true })) return false;
-        record.enabled = true;
-        const snapshotTheme = themeNameFromPayload(snapshot.payload);
-        if (snapshot.scopes?.theme && snapshotTheme) setThemeManagerThemeForCharacter(character.avatar, snapshotTheme);
-    }
-    saveSettingsDebounced();
-    return true;
 }
 
 function greetingFingerprint(text) {
@@ -4044,9 +4010,6 @@ function openingGreetingInfo(character) {
     return info;
 }
 
-/** The tag filter's "no filter" value, as the greeting panel spells it. */
-const ALL_GREETING_TAGS = '__all__';
-
 /**
  * Adds the greeting catalog to SillyTavern's swipe picker for the opening
  * message: each swipe's name beside its number, a tag filter, and a dropdown
@@ -4302,114 +4265,6 @@ function snapshotGreetingBindings(snapshotId) {
     });
     if (migrated) saveSettingsDebounced();
     return bindings;
-}
-
-async function chooseGreetingCandidate(character, { onlySnapshotId = null, title = '绑定开场白快照', confirmLabel = '确认绑定' } = {}) {
-    const records = greetingBindingRecords(character);
-    const candidates = greetingCandidates(character).filter(candidate => !onlySnapshotId || records[candidate.key]?.snapshotId === onlySnapshotId);
-    if (!candidates.length) {
-        toastr.warning(onlySnapshotId ? '当前角色没有可解绑的开场白。' : '当前角色还没有可绑定的开场白。', '一键快照');
-        return null;
-    }
-    const root = $('<div class="ocs-greeting-choice"><div class="ocs-greeting-choice-tags"><div class="ocs-greeting-choice-tag-list" role="group" aria-label="选择开场白标签"></div></div><label class="ocs-greeting-choice-label">开场白<select class="text_pole ocs-greeting-choice-select"></select></label><p class="ocs-greeting-choice-preview"></p></div>');
-    const tagButtons = root.find('.ocs-greeting-choice-tag-list');
-    const select = root.find('.ocs-greeting-choice-select');
-    const tags = [...new Set(candidates.flatMap(candidate => candidate.tags))].sort((a, b) => a.localeCompare(b, 'zh-Hans-CN'));
-    const tagOptions = [{ key: ALL_GREETING_TAGS, label: '全部' }];
-    if (candidates.some(candidate => !candidate.tags.length)) tagOptions.push({ key: '__untagged__', label: '无标签' });
-    tagOptions.push(...tags.map(tag => ({ key: tag, label: tag })));
-    const selectedTags = new Set();
-    let untaggedOnly = false;
-    const renderCandidates = () => {
-        const filtered = candidates.filter(candidate => untaggedOnly
-            ? !candidate.tags.length
-            : [...selectedTags].every(tag => candidate.tags.includes(tag)));
-        select.empty();
-        for (const candidate of filtered) select.append($('<option></option>').val(candidate.key).text(candidate.label));
-        root.find('.ocs-greeting-choice-preview').text(filtered.find(candidate => candidate.key === select.val())?.text ?? '');
-        tagButtons.find('.ocs-greeting-choice-tag').each((_, node) => {
-            const button = $(node);
-            const key = String(button.attr('data-tag') ?? '');
-            const active = key === ALL_GREETING_TAGS ? !selectedTags.size && !untaggedOnly
-                : key === '__untagged__' ? untaggedOnly
-                    : selectedTags.has(key);
-            button.toggleClass('is-active', active).attr('aria-pressed', active ? 'true' : 'false');
-        });
-    };
-    for (const option of tagOptions) {
-        const tag = $('<button type="button" class="ocs-greeting-choice-tag"></button>')
-            .text(option.label)
-            .attr({ 'data-tag': option.key, 'aria-pressed': 'false' })
-            .on('click', event => {
-                event.preventDefault();
-                event.stopPropagation();
-                if (option.key === ALL_GREETING_TAGS) {
-                    selectedTags.clear();
-                    untaggedOnly = false;
-                } else if (option.key === '__untagged__') {
-                    selectedTags.clear();
-                    untaggedOnly = !untaggedOnly;
-                } else {
-                    untaggedOnly = false;
-                    if (selectedTags.has(option.key)) selectedTags.delete(option.key);
-                    else selectedTags.add(option.key);
-                }
-                renderCandidates();
-            });
-        tagButtons.append(tag);
-    }
-    select.on('change', () => root.find('.ocs-greeting-choice-preview').text(candidates.find(candidate => candidate.key === select.val())?.text ?? ''));
-    renderCandidates();
-    const popup = new Popup(root.get(0), POPUP_TYPE.TEXT, title, {
-        wide: false,
-        leftAlign: true,
-        okButton: confirmLabel,
-        cancelButton: '取消',
-    });
-    popup.dlg.classList.add('ocs-dialog');
-    if (await popup.show() !== POPUP_RESULT.AFFIRMATIVE) return null;
-    return candidates.find(candidate => candidate.key === select.val()) ?? null;
-}
-
-async function bindSnapshotToGreeting(snapshot) {
-    if (!snapshotCanBindToCurrentCharacter(snapshot, { notify: true })) return false;
-    const character = currentCharacter();
-    if (!character?.avatar) return false;
-    const candidate = await chooseGreetingCandidate(character);
-    if (!candidate) return false;
-    const requirements = snapshotRequirements(snapshot);
-    const userMode = await chooseCharacterBindingUserMode(snapshot, requirements, character, { purpose: '开场白快照' });
-    if (userMode === null) return false;
-    if (userMode === 'connect' && !await connectPersonaToCharacter(requirements.personaAvatar, character.avatar)) {
-        toastr.error('无法连接该用户到当前角色。', '一键快照');
-        return false;
-    }
-    settings().greetingBindings[character.avatar] ??= {};
-    settings().greetingBindings[character.avatar][candidate.key] = {
-        snapshotId: snapshot.id,
-        fingerprint: candidate.fingerprint,
-        label: candidate.label,
-        characterName: character.name,
-        userMode,
-    };
-    saveSettingsDebounced();
-    toastr.success(`已将“${candidate.label}”绑定到快照“${snapshot.name}”。`, '一键快照');
-    return true;
-}
-
-async function unbindSnapshotFromGreeting(snapshotId) {
-    const character = currentCharacter();
-    if (!character?.avatar) return false;
-    const candidate = await chooseGreetingCandidate(character, {
-        onlySnapshotId: snapshotId,
-        title: '解绑开场白快照',
-        confirmLabel: '确认解绑',
-    });
-    if (!candidate) return false;
-    delete settings().greetingBindings[character.avatar]?.[candidate.key];
-    if (!Object.keys(settings().greetingBindings[character.avatar] ?? {}).length) delete settings().greetingBindings[character.avatar];
-    saveSettingsDebounced();
-    return true;
 }
 
 function pruneSnapshotGroups() {
@@ -7832,6 +7687,9 @@ function deleteSnapshotById(id) {
     if (binding().snapshotId === id) binding().snapshotId = null;
     if (binding().lastAppliedSnapshotId === id) binding().lastAppliedSnapshotId = null;
     delete settings().snapshotBindings[id];
+    for (const record of Object.values(settings().chatOverrides)) {
+        if (record.snapshotId === id) record.snapshotId = null;
+    }
     for (const [avatar, record] of Object.entries(settings().characterBindings)) {
         if (record?.snapshotId === id) {
             if (themeManagerBindings?.[avatar] === snapshotTheme) delete themeManagerBindings[avatar];
@@ -7867,11 +7725,13 @@ function installLibraryScopeFilter(root, onChange) {
     const tags = $('<div class="ocs-library-scope-tags"></div>');
     const selected = new Set();
     const exact = $('<button type="button" class="ocs-library-exact" role="switch" aria-checked="false" title="只显示范围与所选标签完全相同的快照"><i class="ocs-toggle-icon" aria-hidden="true"></i>仅所选</button>');
+    const toggle = $('<button type="button" class="ocs-button ocs-icon-button ocs-filter-toggle" aria-expanded="false" aria-label="范围筛选" title="范围筛选"><i class="fa-solid fa-filter"></i></button>');
     const state = { selected, exact: false };
     root.data('ocsScopeFilter', state);
 
     function sync() {
         if (!selected.size) state.exact = false;
+        toggle.toggleClass('is-filtered', selected.size > 0).attr('title', selected.size ? '已选范围 ' + selected.size : '范围筛选');
         tags.children().each((_, button) => {
             const key = button.value;
             const active = key ? selected.has(key) : !selected.size;
@@ -7899,7 +7759,15 @@ function installLibraryScopeFilter(root, onChange) {
         onChange();
     });
     sync();
-    root.find('.ocs-library-controls').after(bar.append(tags, exact));
+    const tools = root.find('.ocs-library-tools');
+    tools.find('.ocs-library-bulk').before(toggle);
+    tools.append(exact.prop('hidden', true)).after(bar.append(tags).prop('hidden', true));
+    toggle.on('click', () => {
+        const open = bar.prop('hidden');
+        bar.prop('hidden', !open);
+        exact.prop('hidden', !open);
+        toggle.attr('aria-expanded', String(open));
+    });
 }
 
 function matchesLibraryScopes(scopes, { selected, exact }) {
@@ -7931,12 +7799,10 @@ function visibleSnapshots(root) {
 
 /** One snapshot, collapsed to its summary until opened. */
 function renderSnapshotCard(root, snapshot) {
-    const chatBinding = binding();
+    const chatBinding = activeChatBinding();
     const isBound = chatBinding.snapshotId === snapshot.id && !skipInheritedBinding(chatBinding);
     const characterBindings = snapshotCharacterBindings(snapshot.id);
     const greetingBindings = snapshotGreetingBindings(snapshot.id);
-    const currentCharacterDefault = currentCharacterBinding()?.snapshotId === snapshot.id;
-    const currentGreetingBindings = greetingBindings.filter(item => item.avatar === currentCharacter()?.avatar);
     const isActive = currentAppliedSnapshotId() === snapshot.id;
 
     const card = $('<details class="ocs-snapshot-card"></details>')
@@ -7956,7 +7822,16 @@ function renderSnapshotCard(root, snapshot) {
         summary.append(tick);
     }
     if (feature('snapshot.favoriteShortcuts') && !snapshotBulkMode) summary.append(snapshotFavoriteButton(snapshot));
-    summary.append($('<span class="ocs-card-title"></span>').text(snapshot.name));
+    const heading = $('<span class="ocs-card-heading"></span>').append($('<span class="ocs-card-title"></span>').text(snapshot.name));
+    if (!snapshotBulkMode) {
+        heading.append($('<button type="button" class="ocs-rename" title="重命名" aria-label="重命名快照"><i class="fa-solid fa-pencil"></i></button>').on('click', async event => {
+            event.preventDefault();
+            event.stopPropagation();
+            await renameSnapshot(snapshot);
+            renderSnapshotList(root);
+        }));
+    }
+    summary.append(heading);
     if (snapshot.group) summary.append($('<span class="ocs-card-group"></span>').text(snapshot.group));
     summary.append($('<time></time>').text(new Date(snapshot.updatedAt).toLocaleString()));
     card.append(summary);
@@ -7969,9 +7844,9 @@ function renderSnapshotCard(root, snapshot) {
         const currentChat = currentChatReference();
         const labels = boundChats.map(chat => {
             const here = chat.id === currentChat?.id && (!chat.owner || chat.owner === currentChat?.owner);
-            return `${chat.name}${here && isBound && chatBinding.enabled === false ? '（已停用）' : ''}`;
+            return `${chat.name}${(here && isBound ? chatBinding.enabled : chat.enabled) === false ? '（已停用）' : ''}`;
         });
-        body.append($('<p class="ocs-bound-chats"></p>').text(`已绑定：${labels.join('、')}`));
+        body.append($('<p class="ocs-bound-chats"></p>').text(`聊天绑定：${labels.join('、')}`));
     }
     if (characterBindings.length) {
         body.append($('<p class="ocs-bound-chats"></p>').text(`角色默认：${characterBindings.map(item => `${item.name}${item.enabled ? '' : '（已停用）'}`).join('、')}`));
@@ -7992,38 +7867,10 @@ function renderSnapshotCard(root, snapshot) {
         }
         if (await updateSnapshot(snapshot)) renderSnapshotList(root);
     }));
-    actions.append($('<button class="ocs-button">重命名</button>').on('click', async () => { await renameSnapshot(snapshot); renderSnapshotList(root); }));
     actions.append($('<button class="ocs-button">分组</button>').on('click', async () => { await setSnapshotGroup(snapshot); renderGroups(root); renderSnapshotList(root); }));
-    actions.append($(`<button class="ocs-button">${isBound ? '解绑聊天' : '绑定聊天'}</button>`).on('click', async () => {
-        if (await bindSnapshot(isBound ? null : snapshot.id)) renderSnapshotList(root);
+    actions.append($('<button class="ocs-button">管理绑定</button>').on('click', async () => {
+        if (await manageSnapshotBindings(snapshot)) renderSnapshotList(root);
     }));
-    if (isBound) {
-        const enabled = binding().enabled !== false;
-        actions.append($(`<button class="ocs-button">${enabled ? '停用聊天应用' : '启用聊天应用'}</button>`).on('click', () => {
-            toggleBinding();
-            renderSnapshotList(root);
-        }));
-    }
-    actions.append($(`<button class="ocs-button">${currentCharacterDefault ? '解绑角色' : '绑定角色'}</button>`).on('click', async () => {
-        const changed = currentCharacterDefault
-            ? unbindSnapshotFromCurrentCharacter(snapshot.id)
-            : await bindSnapshotToCurrentCharacter(snapshot);
-        if (changed) renderSnapshotList(root);
-    }));
-    if (currentCharacterDefault) {
-        const enabled = currentCharacterBinding()?.enabled !== false;
-        actions.append($(`<button class="ocs-button">${enabled ? '停用角色应用' : '启用角色应用'}</button>`).on('click', async () => {
-            if (await toggleCurrentCharacterBinding(snapshot.id)) renderSnapshotList(root);
-        }));
-    }
-    actions.append($('<button class="ocs-button">绑定开场白</button>').on('click', async () => {
-        if (await bindSnapshotToGreeting(snapshot)) renderSnapshotList(root);
-    }));
-    if (currentGreetingBindings.length) {
-        actions.append($('<button class="ocs-button">解绑开场白</button>').on('click', async () => {
-            if (await unbindSnapshotFromGreeting(snapshot.id)) renderSnapshotList(root);
-        }));
-    }
     actions.append($('<button class="ocs-button ocs-danger">删除</button>').on('click', async () => {
         if (!await Popup.show.confirm('删除快照', `删除“${snapshot.name}”？角色、世界书和预设本身不会删除。`)) return;
         deleteSnapshotById(snapshot.id);
@@ -8111,6 +7958,163 @@ function renderSnapshotList(root) {
 function renderGroups(root) {
     fillGroupSelect(root.find('.ocs-capture-group'));
     fillGroupSelect(root.find('.ocs-library-filter'), { all: true });
+}
+
+async function readBindingData(path, body, signal) {
+    const response = await fetch(path, {
+        method: 'POST', headers: SillyTavern.getContext().getRequestHeaders(),
+        body: JSON.stringify(body), cache: 'no-store', signal,
+    });
+    if (!response.ok) throw new Error(String(response.status));
+    return response.json();
+}
+
+function snapshotBindingOwners(snapshot) {
+    const counts = new Map();
+    function count(owner) {
+        counts.set(owner, (counts.get(owner) ?? 0) + 1);
+    }
+    for (const row of snapshotChatBindings(snapshot.id)) count(row.owner);
+    for (const row of snapshotCharacterBindings(snapshot.id)) count('character:' + row.avatar);
+    for (const [avatar, records] of Object.entries(settings().greetingBindings)) {
+        for (const record of Object.values(records)) if (record?.snapshotId === snapshot.id) count('character:' + avatar);
+    }
+    const owners = characters.filter(card => card?.avatar).map(card => ({
+        owner: 'character:' + card.avatar, avatar: card.avatar, name: card.name || '未命名角色', card,
+    }));
+    for (const group of chatGroups) {
+        owners.push({ owner: 'group:' + group.id, groupId: group.id, name: group.name || String(group.id) });
+    }
+    const current = chatOwner();
+    for (const item of owners) item.count = counts.get(item.owner) ?? 0;
+    return owners.sort((a, b) => Number(b.count > 0) - Number(a.count > 0)
+        || Number(b.owner === current) - Number(a.owner === current) || a.name.localeCompare(b.name));
+}
+
+async function manageSnapshotBindings(snapshot) {
+    const store = settings();
+    const snapshots = new Map(store.snapshots.map(item => [item.id, item]));
+    const requirements = snapshotRequirements(snapshot);
+    const valid = record => snapshots.has(record?.snapshotId) ? record : null;
+    let groupFiles;
+    async function load({ owner, avatar, card, name, groupId }, signal) {
+        const rows = [];
+        if (card) {
+            rows.push({ kind: 'character', avatar, label: '角色默认', record: valid(store.characterBindings[avatar]) });
+        }
+        const chats = card
+            ? readBindingData('/api/characters/chats', { avatar_url: avatar, metadata: true }, signal)
+            : groupFiles ?? readBindingData('/api/chats/recent', { metadata: true, pinned: [] }, signal);
+        const [chatResult, cardResult] = await Promise.allSettled([
+            chats, card?.shallow ? readBindingData('/api/characters/get', { avatar_url: avatar }, signal) : card,
+        ]);
+        if (signal.aborted) return [];
+        if (chatResult.status === 'rejected' || cardResult.status === 'rejected') throw new Error('读取失败');
+        const files = chatResult.value;
+        if (!card && Array.isArray(files)) groupFiles = files;
+        if (!Array.isArray(files) && !files?.error) throw new Error('无法读取聊天列表');
+        const here = currentChatReference();
+        const byId = new Map();
+        for (const file of Array.isArray(files) ? files : []) {
+            if (!card && String(file.group) !== String(groupId)) continue;
+            const id = String(file.file_id || normalizeChatFileName(file.file_name));
+            if (id) byId.set(id, file.chat_metadata ?? {});
+        }
+        if (here?.owner === owner) byId.set(here.id, chat_metadata);
+        for (const [id, meta] of byId) {
+            const record = valid(resolveChatBinding(owner, id, meta, store.chatOverrides));
+            const inherited = meta.main_chat && record && record.bindingParent !== meta.main_chat;
+            rows.push({
+                kind: 'chat', key: owner + '\u0000' + id, owner, id, avatar, label: id,
+                record: inherited && !feature('snapshot.inheritBranch') ? null : record,
+                parent: meta.main_chat, integrity: meta.integrity, persona: meta.persona,
+                current: here?.owner === owner && here.id === id,
+            });
+        }
+        if (card) {
+            const records = store.greetingBindings[avatar] ?? {};
+            const entries = new Map(greetingCandidates(cardResult.value).map(entry => [entry.key, entry]));
+            for (const key of new Set([...entries.keys(), ...Object.keys(records)])) {
+                const entry = entries.get(key);
+                const record = valid(records[key]);
+                if (!entry && record?.snapshotId !== snapshot.id) continue;
+                rows.push({
+                    kind: 'greeting', avatar, key, group: name, record, entry,
+                    label: entry?.label || record?.label || greetingLabelFromKey(key) || key,
+                    stale: !entry || (record && record.fingerprint !== entry.fingerprint),
+                });
+            }
+        }
+        return rows;
+    }
+    return openBindingManager(snapshot, {
+        owners: snapshotBindingOwners(snapshot), load, snapshots,
+        library: avatar => extension_settings.chatsManager?.libraries?.[avatar],
+        problem: row => bindingTargetProblem(row, snapshot, requirements),
+        save: saveBindingRows,
+    });
+}
+
+function bindingTargetProblem(row, snapshot, req) {
+    if (!snapshot || !hasSnapshotScope(snapshot.scopes ?? {})) return '快照不存在或未记录范围';
+    if (row.kind === 'greeting' && !row.entry) return '找不到开场白';
+    if (req.needsCharacter && (!req.characterAvatar || req.characterAvatar !== row.avatar)) return '角色不匹配';
+    if (req.hasChatWorldbook && (row.kind !== 'chat' || !req.chatId || req.chatId !== row.id
+        || (snapshot.payload.worldInfo.context?.characterAvatar && snapshot.payload.worldInfo.context.characterAvatar !== row.avatar))) return '聊天世界书归属不匹配';
+    if (req.needsPersona) {
+        if (!req.personaAvatar) return '缺少用户归属';
+        const linked = row.persona ? [row.persona] : getConnectedPersonas(row.avatar || row.owner.slice(6));
+        if (linked.length && !linked.includes(req.personaAvatar)) return '用户不匹配';
+    }
+    if (row.kind !== 'chat' && hasThemeManagerConflict(snapshot, row)) {
+        const oldTheme = row.kind === 'character' && row.record?.enabled !== false && themeNameFromPayload(getSnapshot(row.record?.snapshotId)?.payload);
+        if (!oldTheme || oldTheme !== themeManagerThemeForCharacter(row.avatar)) return '角色美化冲突';
+    }
+    return '';
+}
+
+function saveBindingRows(changes) {
+    const store = settings();
+    const touched = new Set();
+    for (const { row, record } of changes) {
+        const { kind, avatar, key } = row;
+        if (kind === 'chat') {
+            store.chatOverrides[key] = {
+                snapshotId: record?.snapshotId ?? null, enabled: record?.enabled !== false,
+                compatibleOnly: record?.compatibleOnly, bindingParent: row.parent ?? null, integrity: row.integrity,
+            };
+            touched.add(key);
+            if (key === currentChatKey()) {
+                greetingSnapshotPending = null;
+                mirrorBindingForNewBranches();
+            }
+        } else if (kind === 'character') {
+            const previous = getSnapshot(row.record?.snapshotId);
+            if (previous && row.record.enabled !== false) removeThemeManagerThemeIfOwned(previous, avatar);
+            if (record) {
+                store.characterBindings[avatar] = record;
+                const snapshot = getSnapshot(record.snapshotId);
+                if (record.enabled !== false && snapshot?.scopes?.theme) setThemeManagerThemeForCharacter(avatar, themeNameFromPayload(snapshot.payload));
+            } else delete store.characterBindings[avatar];
+        } else {
+            const records = store.greetingBindings[avatar] ??= {};
+            if (record) records[key] = record;
+            else delete records[key];
+            if (!Object.keys(records).length) delete store.greetingBindings[avatar];
+            if (avatar === currentCharacter()?.avatar && key === greetingSnapshotPending?.greetingKey) greetingSnapshotPending = null;
+        }
+        row.record = record;
+    }
+    if (touched.size) {
+        for (const [id, chats] of Object.entries(store.snapshotBindings)) {
+            store.snapshotBindings[id] = chats.filter(chat => !touched.has(chat.owner + '\u0000' + chat.id));
+            if (!store.snapshotBindings[id].length) delete store.snapshotBindings[id];
+        }
+        for (const { row, record } of changes) {
+            if (row.kind === 'chat' && record) (store.snapshotBindings[record.snapshotId] ??= []).push({ id: row.id, name: row.label, owner: row.owner, enabled: record.enabled !== false });
+        }
+    }
+    saveSettingsDebounced();
 }
 
 function setSnapshotMobilePage(root, page) {
@@ -8399,7 +8403,7 @@ async function applyCurrentGreetingSnapshot({ showToast = true } = {}) {
     if (applying || chatVisit.intermediate) return false;
     // Explicit chat bindings (even disabled ones) are intentionally stronger
     // than any greeting. They are the user's direct choice for this chat.
-    if (chat_metadata?.[METADATA_KEY]?.snapshotId) return false;
+    if (activeChatBinding().snapshotId) return false;
     // CHAT_CHANGED normally creates this map, but also do it here for a newly
     // created chat whose first greeting arrives after that event.
     cacheOpeningGreetingMap();
@@ -8429,7 +8433,7 @@ async function applyCurrentGreetingSnapshot({ showToast = true } = {}) {
 }
 
 async function applyGreetingSnapshotBeforeGeneration(type, _params, isDryRun) {
-    if (isDryRun || applying || chat_metadata?.[METADATA_KEY]?.snapshotId || ['quiet', 'impersonate', 'continue', 'append', 'appendFinal'].includes(type)) return;
+    if (isDryRun || applying || activeChatBinding().snapshotId || ['quiet', 'impersonate', 'continue', 'append', 'appendFinal'].includes(type)) return;
     const visit = chatVisit;
     const chatId = String(getCurrentChatId() ?? '');
     if (await applyCurrentGreetingSnapshot() || visit !== chatVisit) return;
@@ -8443,7 +8447,7 @@ async function applyGreetingSnapshotBeforeGeneration(type, _params, isDryRun) {
 }
 
 async function applyGreetingSnapshotAfterSwipe(messageId) {
-    if (Number(messageId) !== 0 || chat_metadata?.[METADATA_KEY]?.snapshotId) return;
+    if (Number(messageId) !== 0 || activeChatBinding().snapshotId) return;
     const visit = chatVisit;
     const chatId = String(getCurrentChatId() ?? '');
     if (await applyCurrentGreetingSnapshot() || visit !== chatVisit) return;
@@ -8458,7 +8462,7 @@ async function applyGreetingSnapshotAfterSwipe(messageId) {
 
 async function promoteGreetingSnapshotAfterReply(messageId, type) {
     if (type !== 'normal' || !greetingSnapshotPending) return;
-    if (chat_metadata?.[METADATA_KEY]?.snapshotId) {
+    if (activeChatBinding().snapshotId) {
         greetingSnapshotPending = null;
         return;
     }
@@ -8550,7 +8554,8 @@ async function applyChatVisit(visit) {
     const chatId = String(getCurrentChatId() ?? '');
     // A chat-specific binding always wins. A disabled specific binding is an
     // explicit opt-out and therefore does not fall back to the character one.
-    const value = chat_metadata?.[METADATA_KEY];
+    mirrorBindingForNewBranches();
+    const value = activeChatBinding();
     if (value?.snapshotId) {
         if (skipInheritedBinding(value)) {
             // Older versions indexed inherited bindings as explicit ones.
@@ -8564,16 +8569,9 @@ async function applyChatVisit(visit) {
         }
         if (value.enabled === false) return;
         const snapshot = getSnapshot(value.snapshotId);
-        if (!snapshot) {
-            delete value.snapshotId;
-            rememberCurrentChatBinding(null);
-            saveMetadataDebounced();
-            return;
-        }
+        if (!snapshot) return;
         if (visit.appliedId === snapshot.id) return;
-        if (value.compatibleOnly) {
-            if (!snapshotCanBindToCurrentCharacter(snapshot, { notify: true })) return;
-        } else if (!snapshotCanBindCurrentChat(snapshot, { notify: true })) return;
+        if (!snapshotCanBindCurrentChat(snapshot, { notify: true, allowUserChange: value.compatibleOnly === true })) return;
         visit.appliedId = snapshot.id;
         // Populate the human-readable binding list for bindings created
         // before this version as soon as their chat is visited.
@@ -8590,7 +8588,7 @@ async function applyChatVisit(visit) {
         if (snapshot.scopes?.theme) {
             const stillBound = () => {
                 if (visit !== chatVisit || visit.key !== currentChatKey() || !feature('snapshot')) return false;
-                const current = chat_metadata?.[METADATA_KEY];
+                const current = activeChatBinding();
                 return current?.snapshotId === snapshot.id && current.enabled !== false
                     && !skipInheritedBinding(current) && lastAppliedHere() === snapshot.id;
             };
