@@ -156,15 +156,14 @@ function resolveChatBinding(owner, id, metadata, overrides = settings().chatOver
     return native;
 }
 
-// SillyTavern copies the live metadata when creating a new branch. Existing
-// branches must keep the binding they inherited at creation time.
+// SillyTavern copies the live metadata when creating a new branch.
 function mirrorBindingForNewBranches() {
     const record = settings().chatOverrides[currentChatKey()];
     if (!record || activeChatBinding() !== record) return;
     const live = binding();
     live.snapshotId = record.snapshotId;
     live.enabled = record.enabled;
-    live.bindingParent = chat_metadata.main_chat ?? null;
+    live.bindingParent = record.bindingParent ?? null;
     live.compatibleOnly = record.compatibleOnly === true;
 }
 
@@ -8082,14 +8081,20 @@ async function manageSnapshotBindings(snapshot) {
         }
         if (here?.owner === owner) byId.set(here.id, chat_metadata);
         const indexed = [];
-        for (const [id, meta = {}] of byId) {
+        for (const [id, header] of byId) {
+            const cached = avatar && extension_settings.chatsManager?.chatMeta?.[avatar]?.[id];
+            const meta = header ?? { main_chat: cached?.p, integrity: cached?.i };
             const resolved = chatIndexRow(store, owner, id, meta);
-            if (byId.get(id)) indexed.push(resolved);
+            if (header) indexed.push(resolved);
             const { record, inherited } = resolved;
+            const parent = meta.main_chat ?? null;
+            const override = store.chatOverrides[owner + '\u0000' + id];
+            const independent = !!parent && (record ? !inherited : !!override && override.bindingParent === parent
+                && (!override.integrity || !meta.integrity || override.integrity === meta.integrity));
             rows.push({
                 kind: 'chat', key: owner + '\u0000' + id, owner, id, avatar, label: id,
                 record: inherited && !feature('snapshot.inheritBranch') ? null : record,
-                parent: meta.main_chat, integrity: meta.integrity, persona: meta.persona,
+                parent, independent, integrity: meta.integrity, persona: meta.persona,
                 current: here?.owner === owner && here.id === id,
             });
         }
@@ -8115,6 +8120,7 @@ async function manageSnapshotBindings(snapshot) {
     }
     const saved = await openBindingManager(snapshot, {
         owners: snapshotBindingOwners(snapshot), load, snapshots,
+        inheritBranch: feature('snapshot.inheritBranch'),
         library: avatar => extension_settings.chatsManager?.libraries?.[avatar],
         problem: row => bindingTargetProblem(row, snapshot, requirements),
         save: saveBindingRows,
@@ -8143,14 +8149,14 @@ function bindingTargetProblem(row, snapshot, req) {
 function saveBindingRows(changes) {
     const store = settings();
     const touched = [];
-    for (const { row, record } of changes) {
+    for (const { row, record, inherited = false } of changes) {
         const { kind, avatar, key } = row;
         if (kind === 'chat') {
             store.chatOverrides[key] = {
                 snapshotId: record?.snapshotId ?? null, enabled: record?.enabled !== false,
-                compatibleOnly: record?.compatibleOnly, bindingParent: row.parent ?? null, integrity: row.integrity,
+                compatibleOnly: record?.compatibleOnly, bindingParent: inherited ? null : row.parent ?? null, integrity: row.integrity,
             };
-            touched.push(row);
+            touched.push({ ...row, record, inherited });
             if (key === currentChatKey()) {
                 greetingSnapshotPending = null;
                 mirrorBindingForNewBranches();

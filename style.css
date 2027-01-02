@@ -1265,7 +1265,20 @@ body.big-avatars #user_avatar_block :where(.avatar-container.ocs-persona-fav) .a
 .ocs-bind .ocs-bind-name > *, .ocs-bind summary strong, .ocs-owner-options span, .ocs-owner-trigger span {
     min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
 }
-.ocs-bind-name i { opacity: .6; margin: 0 6px 0 10px; }
+.ocs-bind .ocs-bind-line.ocs-bind-branch {
+    --indent: calc(var(--ocs-depth) * 16px);
+    position: relative; margin-inline-start: var(--indent); width: calc(100% - var(--indent));
+}
+.ocs-bind-branch::before {
+    content: ""; position: absolute; inset: -4px auto 50% -8px; width: 10px;
+    border: solid var(--bind-line); border-width: 0 0 1px 1px; border-bottom-left-radius: 6px;
+    pointer-events: none;
+}
+.ocs-branch-badge {
+    display: inline-flex; align-items: center; gap: 4px; margin-inline-end: 6px; vertical-align: middle;
+    padding: 1px 5px; border-radius: 5px; font-size: .78em;
+    color: var(--bind-accent); background: var(--bind-bg);
+}
 .ocs-bind-line small { opacity: .65; font-size: .85em; }
 .ocs-bind-line .ocs-bind-caption { color: var(--bind-accent); opacity: .9; }
 .ocs-bind-line .ocs-icon-button.ocs-bind-action { flex: none; font-size: 1em; }
@@ -1275,13 +1288,18 @@ body.big-avatars #user_avatar_block :where(.avatar-container.ocs-persona-fav) .a
 .ocs-bind footer { padding-top: 8px; border-top: 1px solid var(--bind-line); margin-top: 8px; }
 .ocs-bind-review { overflow-wrap: anywhere; text-align: left; }
 
+.ocs-owner-anchor { position: relative; }
 .ocs-owner-trigger[aria-expanded=true] > i { transform: rotate(180deg); }
 .ocs-bind .ocs-owner-picker {
-    display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px;
-    border: 1px solid var(--bind-line); border-radius: 8px;
-    margin: 4px 0 8px; padding: 6px;
+    position: absolute; inset: calc(100% + 3px) 0 auto; z-index: 100;
+    display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); gap: 6px;
+    box-sizing: border-box; max-height: min(36dvh, 300px); padding: 7px; overflow: hidden;
+    border: 1px solid var(--bind-line); border-radius: 12px;
+    background: var(--SmartThemeBlurTintColor, #202125);
+    -webkit-backdrop-filter: blur(24px) saturate(1.2);
+    backdrop-filter: blur(24px) saturate(1.2);
+    box-shadow: 0 10px 30px #0005, 0 2px 6px #0003;
 }
-.ocs-bind:has(.ocs-owner-picker) .ocs-bind-list { max-height: 22dvh; }
 .ocs-owner-picker label { margin: 0; padding: 2px 10px; background: color-mix(in srgb, currentColor 7%, transparent); border-radius: 9px; }
 .ocs-bind .ocs-owner-picker label,
 .ocs-bind .ocs-owner-picker input[type=search] {

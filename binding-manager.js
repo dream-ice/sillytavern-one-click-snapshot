@@ -4,23 +4,27 @@ const $ = window.jQuery;
 
 // Chats Manager assigns a whole branch tree to the root chat's folder.
 function chatSections(chats, library) {
-    const folders = new Map((library?.folders ?? []).map(folder => [folder.id, { title: folder.name, rows: [] }]));
+    const folders = new Map((library?.folders ?? []).map(folder => [String(folder.id), { title: folder.name, rows: [] }]));
     const other = { title: folders.size ? '未分组' : '聊天', rows: [] };
     const byId = new Map(chats.map(row => [row.id, row]));
     const children = new Map();
     function parentOf(row) {
         let id = String(row.parent ?? '').replace(/\.jsonl$/i, '');
-        const seen = new Set();
-        while (id && !seen.has(id) && Object.hasOwn(library?.chatAliases ?? {}, id)) {
+        const seen = new Set([row.id]);
+        let match;
+        while (id && !seen.has(id)) {
             seen.add(id);
+            const candidate = byId.get(id);
+            if (candidate) match = candidate;
+            if (!Object.hasOwn(library?.chatAliases ?? {}, id)) break;
             id = library.chatAliases[id];
         }
-        return byId.get(id);
+        return match;
     }
     const roots = [];
     for (const row of chats) {
         const parent = parentOf(row);
-        if (!parent || parent === row) roots.push(row);
+        if (!parent) roots.push(row);
         else {
             if (!children.has(parent)) children.set(parent, []);
             children.get(parent).push(row);
@@ -29,15 +33,16 @@ function chatSections(chats, library) {
     const visited = new Set();
     for (const root of [...roots, ...chats]) {
         if (visited.has(root)) continue;
-        const folder = folders.get(library?.chatFolders?.[root.id]) ?? other;
-        const stack = [root];
+        const folder = folders.get(String(library?.chatFolders?.[root.id])) ?? other;
+        const stack = [{ row: root, parent: null }];
         while (stack.length) {
-            const row = stack.pop();
+            const { row, parent } = stack.pop();
             if (visited.has(row)) continue;
             visited.add(row);
-            row.branch = row !== root;
+            row.parentRow = parent;
+            row.depth = parent ? parent.depth + 1 : 0;
             folder.rows.push(row);
-            stack.push(...[...(children.get(row) ?? [])].reverse());
+            for (const child of [...(children.get(row) ?? [])].reverse()) stack.push({ row: child, parent: row });
         }
     }
     return [...folders.values(), other].filter(folder => folder.rows.length);
@@ -101,13 +106,7 @@ function pickOwner(root, owners, active, onSelect) {
             list.find('button').first().trigger('click');
         }
     });
-    pane.on('keydown', event => {
-        event.stopPropagation();
-        if (event.key === 'Escape') {
-            event.preventDefault();
-            close();
-        }
-    });
+    pane.on('keydown', event => event.stopPropagation());
     render();
 }
 
@@ -118,7 +117,9 @@ export async function openBindingManager(snapshot, api) {
     }
     const root = $(`<div class="ocs-bind">
         <header><div><small class="ocs-kicker">管理绑定</small><h3></h3></div><span class="ocs-bind-count"></span></header>
-        <button class="ocs-owner-trigger" type="button" aria-expanded="false"><span></span><i class="fa-solid fa-chevron-down"></i></button>
+        <div class="ocs-owner-anchor">
+            <button class="ocs-owner-trigger" type="button" aria-expanded="false"><span></span><i class="fa-solid fa-chevron-down"></i></button>
+        </div>
         <div class="ocs-bind-default"></div>
         <div class="ocs-bind-tabs">
             <button type="button" data-kind="chat">聊天 <small></small></button>
@@ -143,6 +144,7 @@ export async function openBindingManager(snapshot, api) {
     const batch = root.find('.ocs-bind-batch');
     const cache = new Map();
     const changes = new Map();
+    const automatic = new Set();
     const picked = new Set();
     const filters = new Set();
     const queries = { chat: '', greeting: '' };
@@ -165,6 +167,29 @@ export async function openBindingManager(snapshot, api) {
         if (action === 'disable') return enabled(row);
         return true;
     };
+    // Recompute descendants from the manual edits, in parent-first order.
+    // Undoing a parent edit must also undo its preview, never a child's own edit.
+    function inheritChanges() {
+        if (!api.inheritBranch) return;
+        for (const row of automatic) changes.delete(row);
+        automatic.clear();
+        for (const item of api.owners) {
+            if (!cache.has(item.owner)) continue;
+            for (const row of item.chatTree) {
+                const parent = row.parentRow;
+                if (!parent || !changes.has(parent) || changes.has(row) || row.independent) continue;
+                const next = changes.get(parent);
+                if (next && row.problem) continue;
+                const initial = original(row);
+                if (!next && !initial) continue;
+                if (next && initial && (next.enabled !== false) === (initial.enabled !== false)
+                    && parent.record?.snapshotId === snapshot.id) continue;
+                changes.set(row, next ? { ...bindRecord(row, snapshot.id), enabled: next.enabled !== false } : null);
+                automatic.add(row);
+            }
+        }
+    }
+
     function change(rows, action) {
         for (const row of rows) {
             if (!allowed(row, action)) continue;
@@ -172,9 +197,12 @@ export async function openBindingManager(snapshot, api) {
             let record = null;
             if (action === 'bind') record = initial ?? bindRecord(row, snapshot.id);
             if (action === 'enable' || action === 'disable') record = { ...pending(row), enabled: action === 'enable' };
-            if (record === initial || (record && initial && (record.enabled !== false) === (initial.enabled !== false))) changes.delete(row);
+            const same = record === initial || (record && initial && (record.enabled !== false) === (initial.enabled !== false));
+            if (same && !automatic.has(row)) changes.delete(row);
             else changes.set(row, record);
+            automatic.delete(row);
         }
+        inheritChanges();
         picked.clear();
         render();
     }
@@ -232,7 +260,11 @@ export async function openBindingManager(snapshot, api) {
         const other = !original(row) && api.snapshots.get(row.record?.snapshotId);
         const name = $('<span class="ocs-bind-name"></span>');
         const title = $('<span></span>').text(row.label).attr('title', row.label);
-        if (row.branch) title.prepend('<i class="fa-solid fa-code-branch"></i>');
+        if (row.parent) {
+            if (row.depth) el.addClass('ocs-bind-branch').attr('style', '--ocs-depth:' + Math.min(row.depth, 4));
+            title.prepend($('<span class="ocs-branch-badge"><i class="fa-solid fa-code-branch"></i>分支</span>')
+                .attr('title', '父聊天 · ' + (row.parentRow?.label ?? row.parent)));
+        }
         name.append(title);
         const note = row.stale ? '开场白已变更' : row.problem || (other ? (record ? '换绑自 ' : '已绑定 · ') + other.name : '')
             || (row.current ? '当前聊天' : '');
@@ -384,6 +416,7 @@ export async function openBindingManager(snapshot, api) {
                 }
                 const library = owner.avatar ? api.library(owner.avatar) : null;
                 owner.folders = chatSections(rows.filter(row => row.kind === 'chat'), library);
+                owner.chatTree = owner.folders.flatMap(folder => folder.rows);
                 owner.grouped = !!library?.folders?.length;
                 owner.expanded = new Set();
                 cache.set(owner.owner, rows);
@@ -416,6 +449,7 @@ export async function openBindingManager(snapshot, api) {
     });
     root.find('footer button').on('click', () => {
         changes.clear();
+        automatic.clear();
         picked.clear();
         for (const item of api.owners) {
             const rows = cache.get(item.owner);
@@ -431,10 +465,11 @@ export async function openBindingManager(snapshot, api) {
             const review = $('<div class="ocs-bind-review"></div>');
             for (const [row, record] of changes) {
                 const previous = api.snapshots.get(row.record?.snapshotId);
+                if (!record && previous && previous.id !== snapshot.id) continue;
                 if (record && previous && previous.id !== snapshot.id) {
                     review.append($('<p></p>').text([row.ownerName, row.label, '原绑定「' + previous.name + '」'].join(' · ')));
                 }
-                updates.push({ row, record });
+                updates.push({ row, record, inherited: automatic.has(row) });
             }
             if (review.children().length) {
                 review.prepend($('<h3></h3>').text('将以下绑定换成「' + snapshot.name + '」？'));
@@ -447,11 +482,28 @@ export async function openBindingManager(snapshot, api) {
         },
     });
     popup.dlg.classList.add('ocs-dialog');
+    const anchor = root.find('.ocs-owner-anchor')[0];
+    function dismissPicker(event) {
+        if (event.type !== 'keydown' && anchor.contains(event.target)) return;
+        const pane = root.find('.ocs-owner-picker');
+        if (!pane.length) return;
+        if (event.type === 'keydown') {
+            if (event.key !== 'Escape') return;
+            event.preventDefault();
+            event.stopPropagation();
+            root.find('.ocs-owner-trigger').trigger('focus');
+        }
+        pane.remove();
+        root.find('.ocs-owner-trigger').attr('aria-expanded', 'false');
+    }
+    const dismissEvents = ['pointerdown', 'focusin', 'keydown'];
+    for (const type of dismissEvents) popup.dlg.addEventListener(type, dismissPicker, true);
     void load();
     try {
         await popup.show();
         return committed;
     } finally {
         controller.abort();
+        for (const type of dismissEvents) popup.dlg.removeEventListener(type, dismissPicker, true);
     }
 }

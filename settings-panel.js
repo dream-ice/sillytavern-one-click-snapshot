@@ -68,7 +68,7 @@ export const FEATURES = [
             {
                 key: 'snapshot.inheritBranch',
                 label: '分支沿用原聊天快照',
-                note: '打开分支时自动应用创建分支时继承的快照。给分支单独绑定快照后，以分支自己的绑定为准。',
+                note: '在管理绑定中，分支跟随父聊天绑定、解绑和启停快照。单独设置过的分支保留自己的选择。',
                 default: false,
             },
             {
