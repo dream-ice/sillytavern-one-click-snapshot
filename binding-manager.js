@@ -109,7 +109,6 @@ function pickOwner(root, owners, active, onSelect) {
         }
     });
     render();
-    input.trigger('focus');
 }
 
 export async function openBindingManager(snapshot, api) {
@@ -266,8 +265,8 @@ export async function openBindingManager(snapshot, api) {
     }
 
     function section(title, items, key) {
-        const closed = owner.closed;
-        const open = search.val().trim() || !closed.has(key);
+        const expanded = owner.expanded;
+        const open = search.val().trim() || expanded.has(key);
         const box = $('<details></details>').prop('open', !!open);
         const head = $('<summary><i class="fa-regular fa-folder"></i></summary>');
         head.append($('<strong></strong>').text(title), $('<small></small>').text(items.filter(pending).length + ' / ' + items.length));
@@ -285,9 +284,9 @@ export async function openBindingManager(snapshot, api) {
         box.on('toggle', () => {
             if (!box[0].isConnected) return;
             if (box.prop('open')) {
-                if (!search.val().trim()) closed.delete(key);
+                if (!search.val().trim()) expanded.add(key);
                 fill();
-            } else closed.add(key);
+            } else if (!search.val().trim()) expanded.delete(key);
         });
         list.append(box.append(head, body));
     }
@@ -386,7 +385,7 @@ export async function openBindingManager(snapshot, api) {
                 const library = owner.avatar ? api.library(owner.avatar) : null;
                 owner.folders = chatSections(rows.filter(row => row.kind === 'chat'), library);
                 owner.grouped = !!library?.folders?.length;
-                owner.closed = new Set();
+                owner.expanded = new Set();
                 cache.set(owner.owner, rows);
             } catch (error) {
                 if (signal.aborted) return;
