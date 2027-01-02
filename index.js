@@ -11,7 +11,6 @@ import {
     event_types,
     getCurrentChatDetails,
     getCurrentChatId,
-    getPastCharacterChats,
     main_api,
     reloadChatMutex,
     reloadCurrentChat,
@@ -176,8 +175,8 @@ function activeChatBinding() {
 
 // A branch copies all plugin metadata, but SillyTavern replaces main_chat
 // with its immediate parent. A rename leaves that parent unchanged.
-function inheritedBinding(value) {
-    return Boolean(chat_metadata.main_chat && value?.snapshotId && value.bindingParent !== chat_metadata.main_chat);
+function inheritedBinding(value, metadata = chat_metadata) {
+    return Boolean(metadata.main_chat && value?.snapshotId && value.bindingParent !== metadata.main_chat);
 }
 
 function skipInheritedBinding(value) {
@@ -3035,27 +3034,64 @@ function currentChatReference() {
     return { id: String(id), name: String(details?.sessionName || id), owner: chatOwner() };
 }
 
+// The card list is a derived index. Never use a shared integrity token alone
+// to identify a chat: all descendants can carry their parent's token.
+function syncBindingIndex(store, rows, fullListing = false) {
+    if (!rows.length) return false;
+    const names = new Set();
+    const touched = new Set();
+    const legacy = new Set();
+    const additions = new Map();
+    for (const row of rows) {
+        if (fullListing) names.add(row.id);
+        touched.add(row.owner + '\u0000' + row.id);
+        if (row.integrity) legacy.add(row.id + '\u0000' + row.integrity);
+        const id = row.record?.snapshotId;
+        if (!id) continue;
+        const chat = { id: row.id, name: row.label || row.id, owner: row.owner, enabled: row.record.enabled !== false };
+        if (row.inherited) chat.inherited = true;
+        if (!additions.has(id)) additions.set(id, new Map());
+        additions.get(id).set(row.owner + '\u0000' + row.id, chat);
+    }
+    let changed = false;
+    const index = store.snapshotBindings;
+    for (const id of new Set([...Object.keys(index), ...additions.keys()])) {
+        const before = index[id] ?? [];
+        const pending = additions.get(id) ?? new Map();
+        const next = [];
+        for (const chat of before) {
+            if (!chat.owner) {
+                if (chat.integrity ? legacy.has(chat.id + '\u0000' + chat.integrity) : names.has(chat.id)) continue;
+                next.push(chat);
+                continue;
+            }
+            const key = chat.owner + '\u0000' + chat.id;
+            if (!touched.has(key)) next.push(chat);
+            else if (pending.has(key)) {
+                next.push(pending.get(key));
+                pending.delete(key);
+            }
+        }
+        next.push(...pending.values());
+        if (JSON.stringify(before) === JSON.stringify(next)) continue;
+        if (next.length) index[id] = next;
+        else delete index[id];
+        changed = true;
+    }
+    return changed;
+}
+
 function rememberCurrentChatBinding(snapshotId) {
     const chat = currentChatReference();
     if (!chat) return;
-    const inherited = inheritedBinding(activeChatBinding());
-    const bindings = settings().snapshotBindings;
-    for (const [id, chats] of Object.entries(bindings)) {
-        // Branches and their parents share the same native integrity token.
-        bindings[id] = (chats ?? []).filter(item => item?.id !== chat.id || (item.owner && item.owner !== chat.owner));
-        if (!bindings[id].length) delete bindings[id];
-    }
-    if (!snapshotId) return;
-    if (inherited) chat.inherited = true;
-    chat.enabled = activeChatBinding().enabled !== false;
-    bindings[snapshotId] ??= [];
-    bindings[snapshotId].push(chat);
+    const record = activeChatBinding();
+    syncBindingIndex(settings(), [{ ...chat, label: chat.name, integrity: chat_metadata.integrity,
+        record: snapshotId ? record : null, inherited: inheritedBinding(record) }]);
 }
 
 function snapshotChatBindings(snapshotId) {
     const chats = settings().snapshotBindings[snapshotId] ?? [];
-    if (feature('snapshot.inheritBranch')) return chats;
-    return chats.filter(chat => !chat.inherited);
+    return chats.filter(chat => !chat.inherited || feature('snapshot.inheritBranch'));
 }
 
 function normalizeChatFileName(name) {
@@ -3098,33 +3134,55 @@ function updateChatBindingAfterRename({ oldFileName, newFileName, avatarId, grou
     if (changed) saveSettingsDebounced();
 }
 
-async function pruneMissingCharacterChatBindings() {
-    const character = currentCharacter();
-    if (!character?.avatar) return false;
+function chatIndexRow(store, owner, id, meta) {
+    const record = resolveChatBinding(owner, id, meta, store.chatOverrides);
+    return { owner, id, integrity: meta.integrity, inherited: inheritedBinding(record, meta),
+        record: store.snapshots.some(item => item.id === record.snapshotId) ? record : null };
+}
+
+let legacyBindingsScanned = false;
+
+// Older builds cached only the filename and integrity. Resolve those entries
+// once, including when the library opens on the welcome screen.
+async function refreshChatBindingIndex() {
+    const store = settings();
+    const legacy = !legacyBindingsScanned && Object.values(store.snapshotBindings).some(chats => chats.some(chat => !chat.owner));
+    const avatar = currentCharacter()?.avatar;
     const owner = chatOwner();
-    let knownChats;
+    if (!legacy && (!avatar || selected_group)) return;
+    let files;
     try {
-        knownChats = await getPastCharacterChats(this_chid);
+        files = legacy
+            ? await readBindingData('/api/chats/recent', { metadata: true, pinned: [] })
+            : await readBindingData('/api/characters/chats', { avatar_url: avatar, metadata: true });
     } catch {
-        return false;
+        return;
     }
-    const existingIds = new Set((knownChats ?? []).map(chat => normalizeChatFileName(chat?.file_name)));
-    let changed = false;
-    for (const snapshot of settings().snapshots) {
-        const requirements = snapshotRequirements(snapshot);
-        // Character-scoped snapshots can only bind chats of that character,
-        // so removing missing filenames here cannot touch another character's
-        // or a group chat's binding.
-        if (!requirements.needsCharacter || requirements.characterAvatar !== character.avatar) continue;
-        const chats = settings().snapshotBindings[snapshot.id] ?? [];
-        const remaining = chats.filter(chat => (chat.owner && chat.owner !== owner) || existingIds.has(chat?.id));
-        if (remaining.length === chats.length) continue;
-        if (remaining.length) settings().snapshotBindings[snapshot.id] = remaining;
-        else delete settings().snapshotBindings[snapshot.id];
-        changed = true;
+    if (!Array.isArray(files) || !files.length || !files.some(file => file.chat_metadata)) return;
+    const rows = [];
+    const here = currentChatReference();
+    const names = new Set();
+    for (const file of files) {
+        const id = String(file.file_id || normalizeChatFileName(file.file_name));
+        const target = !legacy ? owner : file.group != null ? 'group:' + file.group : file.avatar ? 'character:' + file.avatar : '';
+        if (!id || !target) continue;
+        names.add(id);
+        const meta = here?.owner === target && here.id === id ? chat_metadata : file.chat_metadata;
+        if (meta) rows.push(chatIndexRow(store, target, id, meta));
+    }
+    if (legacy && rows.length) legacyBindingsScanned = true;
+    let changed = syncBindingIndex(store, rows, legacy);
+    // Only prune from a successful listing, and only for the queried owner.
+    if (!legacy) {
+        for (const [id, chats] of Object.entries(store.snapshotBindings)) {
+            const kept = chats.filter(chat => chat.owner !== owner || names.has(chat.id) || (here?.owner === owner && here.id === chat.id));
+            if (kept.length === chats.length) continue;
+            if (kept.length) store.snapshotBindings[id] = kept;
+            else delete store.snapshotBindings[id];
+            changed = true;
+        }
     }
     if (changed) saveSettingsDebounced();
-    return changed;
 }
 
 function currentCharacterBinding() {
@@ -4209,6 +4267,7 @@ function greetingBindingRecords(character = currentCharacter()) {
 }
 
 function cacheOpeningGreetingMap() {
+    if (chat_metadata.main_chat) return;
     const character = currentCharacter();
     const chat = SillyTavern.getContext()?.chat;
     if (!character?.avatar || !Array.isArray(chat) || !chat.length) return;
@@ -7996,6 +8055,7 @@ async function manageSnapshotBindings(snapshot) {
     const snapshots = new Map(store.snapshots.map(item => [item.id, item]));
     const requirements = snapshotRequirements(snapshot);
     const valid = record => snapshots.has(record?.snapshotId) ? record : null;
+    let refreshed = false;
     let groupFiles;
     async function load({ owner, avatar, card, name, groupId }, signal) {
         const rows = [];
@@ -8018,18 +8078,24 @@ async function manageSnapshotBindings(snapshot) {
         for (const file of Array.isArray(files) ? files : []) {
             if (!card && String(file.group) !== String(groupId)) continue;
             const id = String(file.file_id || normalizeChatFileName(file.file_name));
-            if (id) byId.set(id, file.chat_metadata ?? {});
+            if (id) byId.set(id, file.chat_metadata);
         }
         if (here?.owner === owner) byId.set(here.id, chat_metadata);
-        for (const [id, meta] of byId) {
-            const record = valid(resolveChatBinding(owner, id, meta, store.chatOverrides));
-            const inherited = meta.main_chat && record && record.bindingParent !== meta.main_chat;
+        const indexed = [];
+        for (const [id, meta = {}] of byId) {
+            const resolved = chatIndexRow(store, owner, id, meta);
+            if (byId.get(id)) indexed.push(resolved);
+            const { record, inherited } = resolved;
             rows.push({
                 kind: 'chat', key: owner + '\u0000' + id, owner, id, avatar, label: id,
                 record: inherited && !feature('snapshot.inheritBranch') ? null : record,
                 parent: meta.main_chat, integrity: meta.integrity, persona: meta.persona,
                 current: here?.owner === owner && here.id === id,
             });
+        }
+        if (syncBindingIndex(store, indexed)) {
+            refreshed = true;
+            saveSettingsDebounced();
         }
         if (card) {
             const records = store.greetingBindings[avatar] ?? {};
@@ -8047,12 +8113,13 @@ async function manageSnapshotBindings(snapshot) {
         }
         return rows;
     }
-    return openBindingManager(snapshot, {
+    const saved = await openBindingManager(snapshot, {
         owners: snapshotBindingOwners(snapshot), load, snapshots,
         library: avatar => extension_settings.chatsManager?.libraries?.[avatar],
         problem: row => bindingTargetProblem(row, snapshot, requirements),
         save: saveBindingRows,
     });
+    return saved || refreshed;
 }
 
 function bindingTargetProblem(row, snapshot, req) {
@@ -8075,7 +8142,7 @@ function bindingTargetProblem(row, snapshot, req) {
 
 function saveBindingRows(changes) {
     const store = settings();
-    const touched = new Set();
+    const touched = [];
     for (const { row, record } of changes) {
         const { kind, avatar, key } = row;
         if (kind === 'chat') {
@@ -8083,7 +8150,7 @@ function saveBindingRows(changes) {
                 snapshotId: record?.snapshotId ?? null, enabled: record?.enabled !== false,
                 compatibleOnly: record?.compatibleOnly, bindingParent: row.parent ?? null, integrity: row.integrity,
             };
-            touched.add(key);
+            touched.push(row);
             if (key === currentChatKey()) {
                 greetingSnapshotPending = null;
                 mirrorBindingForNewBranches();
@@ -8105,15 +8172,7 @@ function saveBindingRows(changes) {
         }
         row.record = record;
     }
-    if (touched.size) {
-        for (const [id, chats] of Object.entries(store.snapshotBindings)) {
-            store.snapshotBindings[id] = chats.filter(chat => !touched.has(chat.owner + '\u0000' + chat.id));
-            if (!store.snapshotBindings[id].length) delete store.snapshotBindings[id];
-        }
-        for (const { row, record } of changes) {
-            if (row.kind === 'chat' && record) (store.snapshotBindings[record.snapshotId] ??= []).push({ id: row.id, name: row.label, owner: row.owner, enabled: record.enabled !== false });
-        }
-    }
+    if (touched.length) syncBindingIndex(store, touched);
     saveSettingsDebounced();
 }
 
@@ -8127,7 +8186,7 @@ function setSnapshotMobilePage(root, page) {
 }
 
 async function openSnapshotPopup({ library = false } = {}) {
-    await pruneMissingCharacterChatBindings();
+    await refreshChatBindingIndex();
     if (pruneSnapshotGroups()) saveSettingsDebounced();
     const root = $(
         `<div class="ocs-popup">
@@ -8382,6 +8441,7 @@ function installQrShortcut() {
 }
 
 function currentGreetingSnapshot() {
+    if (chat_metadata.main_chat) return null;
     const character = currentCharacter();
     const chat = SillyTavern.getContext()?.chat;
     if (!character?.avatar || !Array.isArray(chat) || !chat.length) return null;
@@ -8508,6 +8568,20 @@ async function applyCurrentCharacterDefault() {
 // Welcome screen opens the character's last chat before the clicked chat.
 // Capture the destination before its click handler starts that first load.
 function trackRecentChat(event) {
+    if (event.type === 'keydown' && !['Enter', ' '].includes(event.key)) return;
+    const managed = event.target.closest?.('.chm-chat-row[data-chat-key]');
+    if (managed) {
+        if (managed.querySelector('.chm-batch-select') || event.target.closest('.chm-row-actions')) return;
+        const key = managed.dataset.chatKey;
+        const split = key.indexOf('::');
+        if (split < 1) return;
+        const owner = 'character:' + key.slice(0, split);
+        recentChatTarget = owner === chatOwner() ? null : {
+            owner, file: key.slice(split + 2), expires: Date.now() + 30000,
+        };
+        return;
+    }
+    if (event.type !== 'click') return;
     const row = event.target.closest?.('.recentChat[data-file]');
     if (!row || event.target.closest('.renameChat, .deleteChat, .pinChat')) return;
     const { file, avatar, group } = row.dataset;
@@ -8557,17 +8631,11 @@ async function applyChatVisit(visit) {
     mirrorBindingForNewBranches();
     const value = activeChatBinding();
     if (value?.snapshotId) {
-        if (skipInheritedBinding(value)) {
-            // Older versions indexed inherited bindings as explicit ones.
-            const previous = settings().snapshotBindings[value.snapshotId]?.find(chat =>
-                chat.id === chatId && (!chat.owner || chat.owner === chatOwner()));
-            if (previous && !previous.inherited) {
-                previous.inherited = true;
-                saveSettingsDebounced();
-            }
+        if (skipInheritedBinding(value) || value.enabled === false) {
+            const row = chatIndexRow(settings(), chatOwner(), chatId, chat_metadata);
+            if (syncBindingIndex(settings(), [row])) saveSettingsDebounced();
             return;
         }
-        if (value.enabled === false) return;
         const snapshot = getSnapshot(value.snapshotId);
         if (!snapshot) return;
         if (visit.appliedId === snapshot.id) return;
@@ -8683,6 +8751,7 @@ $(async () => {
     setTimeout(refreshNameMirrorLocks, 0);
     eventSource.on(event_types.SETTINGS_UPDATED, refreshConnectionStatusDisplay);
     document.addEventListener('click', whenSnapshot(trackRecentChat), true);
+    document.addEventListener('keydown', whenSnapshot(trackRecentChat), true);
     eventSource.on(event_types.CHAT_CHANGED, whenSnapshot(onChatChanged));
     eventSource.on(event_types.CHAT_RENAMED, whenSnapshot(updateChatBindingAfterRename));
     eventSource.on(event_types.GENERATION_STARTED, whenSnapshot(applyGreetingSnapshotBeforeGeneration));
